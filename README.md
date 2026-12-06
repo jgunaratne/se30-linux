@@ -182,8 +182,8 @@ puts it (`BASILISK=...` for another place).
 ![System 8 on QEMU's Quadra 800](docs/system8-desktop.png)
 
 A Macintosh desktop for the SE/30 system: a window server, a Finder,
-SimpleText, a Terminal, a Calculator and an Appearance control panel, drawn
-the way Copland was going to be. Copland was the "System 8" Apple promised
+SimpleText, Paint, Write, a Terminal, a Calculator and an Appearance control
+panel, drawn the way Copland was going to be. Copland was the "System 8" Apple promised
 for 1996 and never shipped: gray Platinum windows, themes, a Finder that
 went on working while it copied, and underneath them a kernel that kept
 programs out of each other's memory and shared the processor out among
@@ -296,7 +296,7 @@ no test ever opens a window there.
 
 | Test | Emulated machine | ROM file needed | What it shows |
 |---|---|---|---|
-| `test/unit.sh` | none | none; uses `roms/macse30/97221136.rom` (and any other ROMs in `roms/`) if there | the loader's model of the 68030 MMU (made-up tables and the SE/30 ROM's own) and Basilisk II ROM detection |
+| `test/unit.sh` | none | none; uses `roms/macse30/97221136.rom` (and any other ROMs in `roms/`) if there | the loader's model of the 68030 MMU (made-up tables and the SE/30 ROM's own), Basilisk II ROM detection, Paint's bitmaps and MacPaint files, and Write's text model and Rich Text files |
 | `test/qemu_net_test.py` | QEMU Quadra 800 (68040) | none | kernel, userland, Ethernet end to end: DHCP, ping, HTTP both ways, SSH both ways (Dropbear client and server), SCP |
 | `DISK=out/linux-se30.hda test/qemu_net_test.py` | the same, started from its ROM | `roms/qemu/quadra800.rom` | the same through the whole boot: ROM, loader (SCSI, gzip), kernel |
 | `test/qemu_loader_test.py` | the same | `roms/qemu/quadra800.rom` | the loader's screen, `pause`, `probe`, unpacking xz; the Mac's keyboard and screen as a console; the loader turning a disk for Basilisk II away |
@@ -304,8 +304,8 @@ no test ever opens a window there.
 | `MEDIA=floppy test/mame_boot_test.py` | the same | the same | the same from a floppy, through the ROM's own floppy driver |
 | `MACHINE=iici test/basilisk_boot_test.py` | Basilisk II as a Macintosh IIci (`modelid 5`, 68030 + FPU, 16 MB, 640×480; no MMU, no hardware) | `roms/basilisk/maciici.rom` | the Basilisk II system from its floppy: loader, IIci model detection, 80×30 console, keyboard, Ethernet (DHCP, ping, HTTP, SSH, `dropbearkey`), `poweroff`, real-Mac disk refusal |
 | `MACHINE=se30 test/basilisk_boot_test.py` | Basilisk II as a Macintosh SE/30 (`modelid 3`, 68030 + FPU, 8 MB, 512×342; no MMU, no hardware) | `roms/basilisk/maciici.rom` | the same on the 8 MB / 512×342 SE/30 profile (85×31 `ProFont6x11` console) |
-| `test/system8_host_test.py` | none: System 8 built for this machine, drawing into memory laid out as a 640×480 screen in 256 colors and as an SE/30's 512×342 in black and white | none | the window server, the Finder and the programs, with the compiler's memory and arithmetic checks on: files, windows, menus, the clipboard, appearances; copying behind the scenes, and between two disks; and that what is on the screen is what drawing it all again leaves there |
-| `test/system8_qemu_test.py` | QEMU Quadra 800 (68040) | none; with `roms/qemu/quadra800.rom` also from the ROM | `out/system8.hda`: the system moving from memory onto its disk, the desktop on the frame buffer, the ADB mouse and keyboard, a file copied by the Finder, Terminal, Shut Down; from the ROM with 8 MB; the screen at 1, 2, 4, 8 and 32 bits per pixel |
+| `test/system8_host_test.py` | none: System 8 built for this machine, drawing into memory laid out as a 640×480 screen in 256 colors and as an SE/30's 512×342 in black and white | none | the window server, the Finder and the programs (including Paint and Write), with the compiler's memory and arithmetic checks on: files, windows, menus, the clipboard, appearances, Paint's tools and MacPaint/Netpbm files, Write's fonts, styles, ruler and Rich Text; copying behind the scenes, and between two disks; and that what is on the screen is what drawing it all again leaves there |
+| `test/system8_qemu_test.py` | QEMU Quadra 800 (68040) | none; with `roms/qemu/quadra800.rom` also from the ROM | `out/system8.hda`: the system moving from memory onto its disk, the desktop on the frame buffer, the ADB mouse and keyboard, a file copied by the Finder, Terminal, Paint, Write, Shut Down; from the ROM with 8 MB; the screen at 1, 2, 4, 8 and 32 bits per pixel |
 
 On 2026-12-06, with the images this tree builds:
 

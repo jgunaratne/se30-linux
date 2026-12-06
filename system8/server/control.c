@@ -267,9 +267,10 @@ static int run(int slot, char *line)
 			if (app->said_hello)
 				n += snprintf(out + n, sizeof(out) - n,
 					      "app\tpid=%d\tfront=%d\tname=%s\t"
-					      "path=%s\n", app->pid,
+					      "path=%s\tclassic=%d\n", app->pid,
 					      app == active_client, app->name,
-					      app->path);
+					      app->path,
+					      !!(app->flags & S8_APP_CLASSIC));
 	} else if (!strcmp(cmd, "screen")) {
 		snprintf(out, sizeof(out), "%s\npointer %d,%d\n"
 			 "speed %u ms for 65536 pixels\n",
@@ -284,6 +285,33 @@ static int run(int slot, char *line)
 			error = "look APPEARANCE ACCENT PATTERN";
 		else
 			wm_look(a, b, c);
+	} else if (!strcmp(cmd, "classic")) {
+		if (!*rest) {
+			snprintf(out, sizeof(out),
+				 "classic\tenabled=%d\tmem_kb=%u\t"
+				 "sys_ver=0x%04x\trunning=%d\n",
+				 classic_cfg.enabled, classic_cfg.mem_kb,
+				 classic_cfg.sys_ver, classic_running_count());
+		} else if (!strcmp(rest, "stop")) {
+			classic_set(0, S8_CLASSIC_STOP);
+		} else {
+			S8ClassicCfg cfg = classic_cfg;
+			char mode[16] = "";
+			unsigned mem = cfg.mem_kb, ver = cfg.sys_ver;
+
+			n = sscanf(rest, "%15s %u %x", mode, &mem, &ver);
+			if (n >= 1 && !strcmp(mode, "on"))
+				cfg.enabled = 1;
+			else if (n >= 1 && !strcmp(mode, "off"))
+				cfg.enabled = 0;
+			else
+				error = "classic [on|off [MEM_KB [SYS_VER]]|stop]";
+			if (!error) {
+				cfg.mem_kb = (uint16_t)mem;
+				cfg.sys_ver = (uint16_t)ver;
+				classic_set(&cfg, S8_CLASSIC_APPLY);
+			}
+		}
 	} else if (!strcmp(cmd, "quit")) {
 		reply(slot, "", 0);
 		quit_now(atoi(rest));

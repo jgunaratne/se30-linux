@@ -37,10 +37,13 @@ Flags, for finding out why a Mac will not start (see layout.h):
   pause    wait for a mouse click or a key before starting Linux
   probe    look for RAM beyond what the ROM reported
 
-And one that says what is on the disk:
+And flags that say what is on the disk or how to present start-up:
 
   basilisk  the kernel is the one for the Basilisk II emulator: the loader
             starts it there and nowhere else, and other kernels not there
+  splash    show a "Welcome to Macintosh" startup screen with a progress
+            bar instead of the diagnostic text console (ignored with
+            verbose or pause)
 """
 
 import gzip
@@ -63,6 +66,7 @@ FLAG_NAMES = {
     "pause": "S2_FLAG_PAUSE",
     "probe": "S2_FLAG_PROBE",
     "basilisk": "S2_FLAG_BASILISK",
+    "splash": "S2_FLAG_SPLASH",
 }
 XZ_DICT_SIZE = 1 << 20
 SECTOR = 512

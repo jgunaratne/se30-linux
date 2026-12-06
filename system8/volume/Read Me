@@ -12,11 +12,11 @@ A window's title bar has a close box at the left and, at the right, a zoom box a
 
 Click a menu's title and the menu stays open; or hold the button, slide down and let go on an item. Hold Control and click an icon for a menu of things to do with it.
 
-The fish at the left of the menu bar has About This Computer, which shows how memory is being used. The menu at the right lists the programs that are running. Click the clock to see the date.
+The Apple menu at the left of the menu bar has About This Computer, which shows how memory is being used. The menu at the right lists the programs that are running. Click the clock to see the date.
 
 The programs
 
-They are in Applications. SimpleText reads and writes text, this file included. Terminal is a window onto the Linux underneath, with a shell in it. Calculator does sums. Appearance changes how everything looks, while it is all running: Platinum, Hi-Tech, Gizmo, or Black & White, which is what an SE/30's own screen shows; and with them the accent color and the pattern of the desktop. Calculator and Appearance are in the menu under the fish as well.
+They are in Applications. SimpleText reads and writes plain text, this file included. Paint makes black-and-white pictures with a palette of tools, patterns, line widths and FatBits magnification, and saves them in MacPaint's format. Write is a word processor with fonts, sizes, styles, a ruler for margins, spacing and alignment, and Rich Text files. Terminal is a window onto the Linux underneath, with a shell in it. Calculator does sums. Appearance changes how everything looks, while it is all running: Platinum, Hi-Tech, Gizmo, or Black & White, which is what an SE/30's own screen shows; and with them the accent color and the pattern of the desktop. Classic turns 68k Mac OS binary and API compatibility on or off, chooses how much memory and which Mac OS version Classic applications see, and stops running Classic programs. Calculator, Appearance and Classic are in the Apple menu as well. Sample 68000 Mac OS applications live in Applications > Classic Applications.
 
 From the keyboard
 

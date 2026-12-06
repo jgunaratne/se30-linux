@@ -55,6 +55,8 @@ run "MAME Macintosh IIfx (68030): floppy" "$IIFX_ROM" \
 # steps after it). On this machine it needs no more than a C compiler.
 run "System 8 on this machine: window server, Finder, programs" "" \
   python3 test/system8_host_test.py
+run "System 8 Classic Mac OS binary & API compatibility, control panel" "" \
+  python3 test/system8_classic_test.py
 run "System 8 on QEMU Quadra 800: its disk, screen, mouse, keyboard" \
   "$PROJ/out/system8.hda" python3 test/system8_qemu_test.py
 

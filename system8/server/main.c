@@ -39,6 +39,7 @@
 #include <sys/un.h>
 
 #include "server.h"
+#include "s8/macbin.h"
 
 #define MAX_QUEUED	400	/* messages waiting for a program that is not
 				 * listening, before it is given up on */
@@ -49,6 +50,8 @@
 Client *clients;
 const char *s8_root = "/";
 int quitting;
+S8ClassicCfg classic_cfg = { 1, { 0, 0, 0 }, S8_CLASSIC_MEM_DEFAULT,
+			     S8_CLASSIC_SYS_755 };
 
 static char socket_path[108] = S8_SOCKET_DEFAULT;
 static int listen_fd = -1;
@@ -244,6 +247,111 @@ void look_changed(void)
 	menu_layout();
 }
 
+int classic_running_count(void)
+{
+	Client *c;
+	int n = 0;
+
+	for (c = clients; c; c = c->next)
+		if (c->said_hello && !c->gone && (c->flags & S8_APP_CLASSIC))
+			n++;
+	return n;
+}
+
+static void classic_changed(void)
+{
+	S8ClassicState m = { { S8_S_CLASSIC, sizeof(m) } };
+	Client *c;
+
+	m.cfg = classic_cfg;
+	m.running = classic_running_count();
+	for (c = clients; c; c = c->next)
+		if (c->said_hello && !c->gone)
+			client_send(c, &m);
+}
+
+static void classic_prefs_path(char *path, int size, int make_dir)
+{
+	snprintf(path, size, "%s/System Folder/Preferences", root_prefix());
+	if (make_dir)
+		mkdir(path, 0755);
+	snprintf(path, size, "%s/System Folder/Preferences/Classic",
+		 root_prefix());
+}
+
+static void classic_prefs_load(void)
+{
+	char path[S8_PATH_MAX + 64], line[64];
+	int enabled = 1;
+	unsigned mem_kb = S8_CLASSIC_MEM_DEFAULT;
+	unsigned sys_ver = S8_CLASSIC_SYS_755;
+	FILE *f;
+
+	classic_prefs_path(path, sizeof(path), 0);
+	f = fopen(path, "r");
+	while (f && fgets(line, sizeof(line), f)) {
+		sscanf(line, "enabled=%d", &enabled);
+		sscanf(line, "mem_kb=%u", &mem_kb);
+		sscanf(line, "sys_ver=0x%x", &sys_ver);
+	}
+	if (f)
+		fclose(f);
+	classic_cfg.enabled = enabled ? 1 : 0;
+	if (mem_kb < S8_CLASSIC_MEM_MIN)
+		mem_kb = S8_CLASSIC_MEM_MIN;
+	if (mem_kb > S8_CLASSIC_MEM_MAX)
+		mem_kb = S8_CLASSIC_MEM_MAX;
+	classic_cfg.mem_kb = (uint16_t)mem_kb;
+	if (sys_ver != S8_CLASSIC_SYS_71 && sys_ver != S8_CLASSIC_SYS_755 &&
+	    sys_ver != S8_CLASSIC_SYS_80)
+		sys_ver = S8_CLASSIC_SYS_755;
+	classic_cfg.sys_ver = (uint16_t)sys_ver;
+}
+
+static void classic_prefs_save(void)
+{
+	char path[S8_PATH_MAX + 64];
+	FILE *f;
+
+	classic_prefs_path(path, sizeof(path), 1);
+	f = fopen(path, "w");
+	if (!f)
+		return;
+	fprintf(f, "enabled=%d\nmem_kb=%u\nsys_ver=0x%04x\n",
+		classic_cfg.enabled, classic_cfg.mem_kb, classic_cfg.sys_ver);
+	fclose(f);
+}
+
+void classic_set(const S8ClassicCfg *cfg, int action)
+{
+	if (cfg) {
+		uint16_t mem = cfg->mem_kb;
+		uint16_t ver = cfg->sys_ver;
+
+		if (mem < S8_CLASSIC_MEM_MIN)
+			mem = S8_CLASSIC_MEM_MIN;
+		if (mem > S8_CLASSIC_MEM_MAX)
+			mem = S8_CLASSIC_MEM_MAX;
+		if (ver != S8_CLASSIC_SYS_71 && ver != S8_CLASSIC_SYS_755 &&
+		    ver != S8_CLASSIC_SYS_80)
+			ver = S8_CLASSIC_SYS_755;
+		classic_cfg.enabled = cfg->enabled ? 1 : 0;
+		classic_cfg.mem_kb = mem;
+		classic_cfg.sys_ver = ver;
+		classic_prefs_save();
+	}
+	if (!classic_cfg.enabled || action == S8_CLASSIC_STOP) {
+		S8AppEvent q = { { S8_S_APP, sizeof(q) }, S8_AE_QUIT };
+		Client *c;
+
+		for (c = clients; c; c = c->next)
+			if (c->said_hello && !c->gone &&
+			    (c->flags & S8_APP_CLASSIC))
+				client_send(c, &q);
+	}
+	classic_changed();
+}
+
 /* ---- settings that outlast a restart ---- */
 
 static void prefs_path(char *path, int size, int make_dir)
@@ -272,6 +380,7 @@ static void prefs_load(void)
 		fclose(f);
 	s8_theme_make(&theme, look, accent, pattern, screen_depth == 1);
 	screen_mono(theme.mono);
+	classic_prefs_load();
 }
 
 void prefs_save(void)
@@ -292,14 +401,24 @@ void prefs_save(void)
 
 int launch(const char *path, const char *arg)
 {
-	char real[PATH_MAX];
+	char real[PATH_MAX], runner[PATH_MAX];
 	Client *c;
-	int pid, i, slot = -1;
+	int pid, i, slot = -1, is_mac = 0;
 
 	/* An alias leads to the program itself. */
 	if (!realpath(path, real)) {
 		LOG("cannot start %s: %s", path, strerror(errno));
 		return -1;
+	}
+	if (s8_mac_is_app(real)) {
+		if (!classic_cfg.enabled) {
+			LOG("Classic compatibility is off: not starting %s",
+			    real);
+			return -1;
+		}
+		snprintf(runner, sizeof(runner), "%s/System Folder/Classic",
+			 root_prefix());
+		is_mac = 1;
 	}
 	for (c = clients; c; c = c->next) {
 		if (c->gone || strcmp(c->path, real))
@@ -341,6 +460,15 @@ int launch(const char *path, const char *arg)
 		signal(SIGPIPE, SIG_DFL);
 		if (chdir(s8_root)) {
 			/* It starts wherever we are, then. */
+		}
+		if (is_mac) {
+			if (arg && *arg)
+				execl(runner, runner, real, arg, (char *)0);
+			else
+				execl(runner, runner, real, (char *)0);
+			fprintf(stderr, "system8: cannot run %s: %s\n", runner,
+				strerror(errno));
+			_exit(127);
 		}
 		if (arg && *arg)
 			execl(real, real, arg, (char *)0);
@@ -408,6 +536,8 @@ static void say_welcome(Client *c)
 	m.screen_h = screen.h;
 	m.depth = screen_depth;
 	m.theme = theme;
+	m.classic = classic_cfg;
+	m.classic_running = classic_running_count();
 	client_send(c, &m);
 }
 
@@ -448,6 +578,10 @@ static void hello(Client *c, const S8Hello *m)
 	c->said_hello = 1;
 	c->pong = ping_serial;
 	say_welcome(c);
+	if (c->flags & S8_APP_FINDER)
+		wm_splash_progress(96, "Loading desktop\xE2\x80\xA6");
+	if (c->flags & S8_APP_CLASSIC)
+		classic_changed();
 	if (!active_client)
 		wm_set_active_client(c);
 	LOG("%s is running (pid %d)", c->name, c->pid);
@@ -462,6 +596,7 @@ static void list_apps(Client *to)
 		if (!c->said_hello || c->gone)
 			continue;
 		m.apps[m.count].pid = c->pid;
+		m.apps[m.count].flags = c->flags;
 		memcpy(m.apps[m.count].name, c->name, S8_NAME_MAX);
 		memcpy(m.apps[m.count].icon, c->icon, S8_NAME_MAX);
 		m.count++;
@@ -653,6 +788,13 @@ static int handle(Client *c, const char *buf, int n, int fd)
 		free(m);
 		break;
 	}
+	case S8_C_CLASSIC_SET: {
+		const S8ClassicSet *m = (const S8ClassicSet *)buf;
+
+		NEED(S8ClassicSet);
+		classic_set(&m->cfg, m->action);
+		break;
+	}
 	default:
 		LOG("%s: unknown message %d", c->name, h->type);
 		break;
@@ -723,6 +865,7 @@ static void client_free(Client *c)
 {
 	Client **link;
 	int was_finder = c->said_hello && (c->flags & S8_APP_FINDER);
+	int was_classic = c->said_hello && (c->flags & S8_APP_CLASSIC);
 
 	if (c->said_hello)
 		LOG("%s has quit", c->name);
@@ -743,6 +886,8 @@ static void client_free(Client *c)
 	close(c->fd);
 	free(c);
 	menu_layout();
+	if (was_classic)
+		classic_changed();
 	if (was_finder && !quitting && want_finder) {
 		/* The desktop is not optional. */
 		finder_at = now_ms() + FINDER_AGAIN_MS;

@@ -125,6 +125,49 @@ def main(argv: list[str]) -> int:
     note("bring the Finder to the front",
          s8.timed(f"click {disk_icon[0]} {disk_icon[1]}"))
 
+    # Paint and Write, started from Applications and worked briefly.
+    s8.click(*disk_icon, times=2)
+    disk = s8.window("Macintosh HD")
+    s8.click(*s8.icon_in(disk, names("/"), "Applications"), times=2)
+    apps = s8.window("Applications")
+    app_names = names("/Applications")
+    icon = s8.icon_in(apps, app_names, "Paint")
+    note("start Paint", s8.timed(f"click {icon[0]} {icon[1]} 2"))
+    paint = system8.PaintWindow(s8, "untitled")
+    paint.tool("rect")
+    p0, p1 = paint.at(30, 20), paint.at(130, 80)
+    note("Paint: draw a rectangle",
+         s8.timed(f"drag {p0[0]} {p0[1]} {p1[0]} {p1[1]}"))
+    paint.pattern(5)
+    paint.tool("bucket")
+    mid = paint.at(80, 50)
+    note("Paint: pour a pattern into it", s8.timed(f"click {mid[0]} {mid[1]}"))
+    s8.key("cmd+s")
+    s8.type("SpeedPic")
+    s8.key("return")
+    s8.key("cmd+q")
+    while s8.app("Paint"):
+      time.sleep(0.5)
+    s8.sync()
+
+    apps = s8.window("Applications")
+    icon = s8.icon_in(apps, app_names, "Write")
+    note("start Write", s8.timed(f"click {icon[0]} {icon[1]} 2"))
+    s8.write("A paragraph of words to set out in lines, so that a key "
+             "has a line or two to lay out again beside itself.")
+    note("Write: type a character", s8.timed("key x"))
+    for _ in range(6):
+      s8.key("shift+left")
+    note("Write: make a word bold", s8.timed("key cmd+b"))
+    s8.key("cmd+s")
+    s8.type("SpeedDoc")
+    s8.key("return")
+    s8.key("cmd+q")
+    while s8.app("Write"):
+      time.sleep(0.5)
+    s8.sync()
+    s8.key("cmd+w")                   # Applications
+
     # Copying comes last: a small file there and then, a folder behind the
     # scenes. What a copy has written goes on reaching the disk for a while
     # after it is over, which would count against whatever came next.

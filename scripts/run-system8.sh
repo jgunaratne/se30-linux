@@ -71,7 +71,7 @@ case $MODE in
   kernel)
     kernel=$PROJ/build/linux-system8/vmlinux
     [ -f "$kernel" ] || die "no kernel at $kernel (run scripts/build-kernel.sh system8)"
-    args+=(-kernel "$kernel" -append console=tty0)
+    args+=(-kernel "$kernel" -append "console=ttyS0,9600 quiet")
     ;;
   *)
     die "usage: scripts/run-system8.sh [disk|kernel]"

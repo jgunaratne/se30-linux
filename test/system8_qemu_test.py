@@ -18,7 +18,8 @@ SCSI disk and is started several ways.
     keyboard; so the path from ADB through the kernel to a window is real,
   * the Finder copies a file by way of a process of its own,
   * a program started from the Finder runs: Terminal gets a shell, and what
-    is typed into its window is carried out,
+    is typed into its window is carried out; Paint draws and saves a
+    picture; Write sets styled text and saves Rich Text,
   * a program that never stops to listen does not stop the others, which is
     what Copland's "preemptive multitasking" was to be,
   * Shut Down, from the Special menu, powers the machine off.
@@ -52,7 +53,7 @@ import system8
 
 PROJ = emulators.PROJ
 LOGS = emulators.LOGS
-DISK = PROJ / "out/system8.hda"
+DISK = pathlib.Path(os.environ.get("DISK", str(PROJ / "out/system8.hda")))
 KERNEL = PROJ / "build/linux-system8/vmlinux"
 
 
@@ -177,6 +178,127 @@ def color_run(checks: emulators.Checks) -> None:
     checks.record("Control-C in the Terminal's window stops it",
                   stopped.strip() == "stopped")
 
+    # Paint, on the 68k build: draw a rectangle, pour a pattern into it,
+    # save, and read the file back over the serial port to compare every
+    # pixel. Close About This Computer first, which sits over Applications.
+    s8.choose("(programs)", "Finder")
+    s8.key("cmd+w")
+    apps = s8.window("Applications")
+    app_names = guest_names(qemu, "/Applications")
+    s8.click(*s8.icon_in(apps, app_names, "Paint"), times=2)
+    deadline = time.time() + 30
+    while not s8.window("untitled") and time.time() < deadline:
+      time.sleep(0.5)
+    s8.sync()
+    if s8.window("untitled"):
+      paint = system8.PaintWindow(s8, "untitled")
+      paint.tool("rect")
+      s8.drag(*paint.at(40, 30), *paint.at(139, 89))
+      paint.pattern(5)
+      paint.tool("bucket")
+      s8.click(*paint.at(90, 60))
+      s8.key("cmd+s")
+      s8.type("QemuPic")
+      s8.key("return")
+      got = system8.Painting.from_bytes(s8.read_file("/Documents/QemuPic"))
+      want = system8.Painting()
+      want.frame(40, 30, 100, 60)
+      for y in range(31, 89):
+        for x in range(41, 139):
+          want.put(x, y, got.pattern_bit(5, x, y))
+      diff = want.differences(got)
+      checks.record("Paint, started from the Finder, paints and saves a "
+                    "picture", not diff,
+                    "" if not diff else f"{len(diff)} pixels wrong")
+      s8.key("cmd+q")
+      deadline = time.time() + 15
+      while s8.app("Paint") and time.time() < deadline:
+        time.sleep(0.3)
+      s8.sync()
+    else:
+      checks.record("Paint, started from the Finder, paints and saves a "
+                    "picture", False, "no window called untitled")
+
+    # Write, on the 68k build: styled text and paragraph formatting saved
+    # as Rich Text and read back here.
+    s8.click(*s8.icon_in(apps, app_names, "Write"), times=2)
+    deadline = time.time() + 30
+    while not s8.window("untitled") and time.time() < deadline:
+      time.sleep(0.5)
+    s8.sync()
+    if s8.window("untitled"):
+      s8.choose("Font", "System")
+      s8.choose("Style", "Double Size")
+      s8.choose("Format", "Center")
+      s8.write("On 68k\n")
+      s8.choose("Font", "Small")
+      s8.choose("Style", "Regular Size")
+      s8.choose("Format", "Align Left")
+      s8.choose("Style", "Bold")
+      s8.write("Bold")
+      s8.choose("Style", "Bold")
+      s8.write(" plain.")
+      s8.key("cmd+s")
+      s8.type("QemuDoc")
+      s8.key("return")
+      doc = system8.RichText(s8.read_file("/Documents/QemuDoc"))
+      checks.record("Write, started from the Finder, sets styled text and "
+                    "saves Rich Text",
+                    doc.text == "On 68k\nBold plain." and
+                    doc.looks_of("On 68k") ==
+                    {system8.Look("System", 24.0, frozenset())} and
+                    doc.looks_of("Bold") ==
+                    {system8.Look("Small", 9.0, frozenset({"bold"}))} and
+                    [p["align"] for p in doc.paragraphs] == ["center", "left"],
+                    repr(doc.text))
+      s8.key("cmd+q")
+      deadline = time.time() + 15
+      while s8.app("Write") and time.time() < deadline:
+        time.sleep(0.3)
+      s8.sync()
+    else:
+      checks.record("Write, started from the Finder, sets styled text and "
+                    "saves Rich Text", False, "no window called untitled")
+
+    # Classic 68k Mac OS compatibility + Classic control panel toggle on m68k.
+    classic_check, _ = con.run("test -f '/Applications/Classic Applications/Mac Info 68k' && echo yes")
+    if classic_check.strip() == "yes":
+      con.run("s8ctl classic on 1024 0x0755")
+      s8.choose("(programs)", "Finder")
+      apps = s8.window("Applications")
+      s8.click(*s8.icon_in(apps, guest_names(qemu, "/Applications"),
+                           "Classic Applications"), times=2)
+      cwin = s8.window("Classic Applications")
+      s8.click(*s8.icon_in(cwin,
+                           guest_names(qemu, "/Applications/Classic Applications"),
+                           "Mac Info 68k"), times=2)
+      deadline = time.time() + 25
+      while not s8.window("Mac Info 68k") and time.time() < deadline:
+        time.sleep(0.5)
+      s8.sync()
+      mapp = s8.app("Mac Info 68k")
+      checks.record("Classic 68000 MacBinary app runs on m68k QEMU Quadra 800",
+                    s8.window("Mac Info 68k") is not None and mapp is not None and
+                    mapp.get("classic") == "1")
+      s8.choose("(system)", "Classic")
+      deadline = time.time() + 15
+      while not s8.window("Classic") and time.time() < deadline:
+        time.sleep(0.5)
+      s8.sync()
+      cp = s8.window("Classic")
+      cpat = system8.pair(cp["at"])
+      # Toggle Enable checkbox OFF -> running 68000 app quits immediately.
+      s8.click(cpat[0] + 30, cpat[1] + 63)
+      deadline = time.time() + 15
+      while s8.app("Mac Info 68k") is not None and time.time() < deadline:
+        time.sleep(0.5)
+      st = system8.fields(s8.ctl("classic"))
+      checks.record("Classic control panel turns compatibility OFF and quits 68k app on m68k",
+                    st.get("enabled") == "0" and s8.app("Mac Info 68k") is None,
+                    str(st))
+      s8.click(cpat[0] + 30, cpat[1] + 63)
+      s8.key("cmd+q")
+
     colors = s8.census()
     seen = s8.picture(LOGS / "system8-qemu.png")
     checks.record("the screen is in color, in the Platinum gray, and QEMU's "
@@ -212,6 +334,12 @@ def rom_run(checks: emulators.Checks, rom: str) -> None:
     mounts, _ = con.run("grep -c ' hfs ' /proc/mounts")
     checks.record("a Macintosh (HFS) disk is mounted beside it",
                   mounts.strip() == "1")
+    fbcon_log, _ = con.run("dmesg | grep -i 'fbcon:'")
+    checks.record("the Welcome to Macintosh boot screen stays up without "
+                  "console text taking over",
+                  "Deferring console take-over" in fbcon_log and
+                  "Taking over console" not in fbcon_log,
+                  " / ".join(fbcon_log.splitlines()))
     s8.click(*s8.desktop_icon(0), times=2)
     disk = s8.window("Macintosh HD")
     s8.click(*s8.icon_in(disk, guest_names(qemu, "/"), "Read Me"),

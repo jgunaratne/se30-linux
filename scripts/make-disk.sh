@@ -56,7 +56,11 @@ case $SYSTEM in
     K=$PROJ/src/linux
     KO=$PROJ/build/linux-system8
     KINDS=${KINDS:-scsi}
-    DEFAULT_CMDLINE="console=tty0"
+    # Keep kernel log lines off tty0 so the boot loader's "Welcome to
+    # Macintosh" screen stays up until System 8 takes over the frame buffer;
+    # the fallback shell on tty1 still triggers deferred console takeover.
+    DEFAULT_CMDLINE="console=ttyS0,9600 quiet"
+    FLAGS=${FLAGS:+$FLAGS,}splash
     NAME=${NAME:-system8}
     SCSI_MB=${SCSI_MB:-32}
     VOLUME=${VOLUME:-$PROJ/build/system8/volume}
@@ -114,6 +118,11 @@ CFLAGS=(-m68020 -msoft-float -O2 -std=gnu11 -fms-extensions
         -fno-strict-aliasing -fno-tree-loop-distribute-patterns
         -fno-delete-null-pointer-checks --param=min-pagesize=0
         -Wall -Wno-unused-function)
+# Only build the graphical splash into stage 2 when requested (system8 SCSI
+# disks); the 1.44 MB se30 floppy is too tight for the extra bitmap art.
+case ",$FLAGS," in
+  *,splash,*) CFLAGS+=(-DSTAGE2_SPLASH) ;;
+esac
 for unit in stage2 unpack_xz unpack_gzip; do
   "${CROSS}gcc" "${CFLAGS[@]}" "${KINC[@]}" -I"$SRC" -c -o "$B/$unit.o" "$SRC/$unit.c"
 done

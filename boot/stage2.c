@@ -25,6 +25,9 @@
  * is not done here, so they are recognised and turned away (mmu030.h).
  */
 #include "layout.h"
+#ifdef STAGE2_SPLASH
+#include "splash.h"
+#endif
 #include "unpack.h"
 
 #include <linux/types.h>
@@ -393,10 +396,75 @@ static void at(u32 col, u32 row)
 #define BAR_ROW		6
 #define DETAIL_ROW	9
 
+#ifdef STAGE2_SPLASH
+static bool splash_on;
+static int splash_lo, splash_hi, splash_last = -1;
+
+static struct splash_fb splash_screen(void)
+{
+	struct splash_fb fb = {
+		.base = scr.base,
+		.stride = scr.rowbytes,
+		.w = (int)scr.width,
+		.h = (int)scr.height,
+		.bpp = (int)scr.depth,
+	};
+
+	return fb;
+}
+
+static void splash_begin(int pct, const char *msg)
+{
+	struct splash_fb fb = splash_screen();
+	u32 mode = enter32();
+
+	splash_draw(&fb, pct, msg);
+	leave32(mode);
+	splash_last = pct;
+}
+
+static void splash_advance(int pct, const char *msg)
+{
+	struct splash_fb fb;
+	u32 mode;
+
+	if (!splash_on)
+		return;
+	if (!msg && pct <= splash_last)
+		return;
+	if (pct < splash_last)
+		pct = splash_last;
+	fb = splash_screen();
+	mode = enter32();
+	splash_progress(&fb, pct, msg);
+	leave32(mode);
+	splash_last = pct;
+}
+
+static void splash_stage(int lo, int hi, const char *msg)
+{
+	splash_lo = lo;
+	splash_hi = hi;
+	splash_advance(lo, msg);
+}
+#else
+#define splash_on	false
+static void splash_begin(int pct, const char *msg) { (void)pct; (void)msg; }
+static void splash_advance(int pct, const char *msg) { (void)pct; (void)msg; }
+static void splash_stage(int lo, int hi, const char *msg)
+{
+	(void)lo;
+	(void)hi;
+	(void)msg;
+}
+#endif
+
 static void status(const char *s)
 {
 	u32 i;
 
+	if (splash_on)
+		return;
 	at(2, STATUS_ROW);
 	print(s);
 	for (i = scr.cx; i < scr.cols; i++)
@@ -408,7 +476,23 @@ static void bar(u32 done, u32 total)
 {
 	u32 cells, filled, i, line, mode;
 
-	if (!scr.depth || scr.cols < 12)
+	if (!scr.depth)
+		return;
+#ifdef STAGE2_SPLASH
+	if (splash_on) {
+		int pct;
+
+		if (done >= total)
+			pct = splash_hi;
+		else
+			pct = splash_lo + (int)((done >> 8) *
+						(u32)(splash_hi - splash_lo) /
+						((total >> 8) + 1));
+		splash_advance(pct, NULL);
+		return;
+	}
+#endif
+	if (scr.cols < 12)
 		return;
 	cells = scr.cols - 4;
 	/* In units of 256 bytes, so the product stays within 32 bits. */
@@ -435,6 +519,13 @@ static void bar(u32 done, u32 total)
 static void __attribute__((noreturn)) fail(const char *what, s32 code)
 {
 	s2_header.failure = (u32)what;
+#ifdef STAGE2_SPLASH
+	if (splash_on) {
+		splash_on = false;
+		if (scr.depth)
+			screen_clear();
+	}
+#endif
 	at(2, STATUS_ROW);
 	print("Cannot start Linux: ");
 	print(what);
@@ -895,17 +986,29 @@ void stage2_main(void)
 
 	mode24 = !MMU32bit;
 	screen_init();
-	if (scr.depth)
-		screen_clear();
-	at(2, 1);
-	print("se30-linux for the ");
-	print(model_name(model));
-	if (basilisk)
-		print(" in Basilisk II");
-	at(2, 2);
-	print(cpu == 4 ? "68040, " : "68030, ");
-	print_dec(memtop >> 20);
-	print(" MB seen by the ROM");
+#ifdef STAGE2_SPLASH
+	splash_on = (h->flags & S2_FLAG_SPLASH) &&
+		    !(h->flags & (S2_FLAG_VERBOSE | S2_FLAG_PAUSE)) &&
+		    scr.depth;
+	if (splash_on) {
+		splash_lo = 0;
+		splash_hi = 25;
+		splash_begin(0, "Reading startup disk\xE2\x80\xA6");
+	} else
+#endif
+	{
+		if (scr.depth)
+			screen_clear();
+		at(2, 1);
+		print("se30-linux for the ");
+		print(model_name(model));
+		if (basilisk)
+			print(" in Basilisk II");
+		at(2, 2);
+		print(cpu == 4 ? "68040, " : "68030, ");
+		print_dec(memtop >> 20);
+		print(" MB seen by the ROM");
+	}
 
 	moved = pmmu ? first_moved(memtop) : memtop;
 	if (h->flags & S2_FLAG_VERBOSE)
@@ -972,7 +1075,10 @@ void stage2_main(void)
 		iop_scc_bypass(IIFX_SCC_IOP);
 
 	status("Unpacking");
-	bar(0, 1);
+	if (splash_on)
+		splash_stage(25, 45, "Unpacking system\xE2\x80\xA6");
+	else
+		bar(0, 1);
 	unpack_to = (u8 *)KERNEL_ADDR;
 	if (unpack((u8 *)COMP_ADDR, h->image_len) ||
 	    unpack_done != h->image_raw)
@@ -981,6 +1087,8 @@ void stage2_main(void)
 	       h->kernel_end - KERNEL_ADDR - h->image_raw);
 
 	status("Starting Linux");
+	if (splash_on)
+		splash_advance(48, "Starting System 8\xE2\x80\xA6");
 
 	/* FPU: fnop traps without one; a 6888x is told apart by its frame. */
 	if (try_fnop()) {

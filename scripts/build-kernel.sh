@@ -70,7 +70,10 @@ fi
 # is put together here: the SE/30's, then the lines it adds.
 CONFIG_IN=$PROJ/kernel/$DEFCONFIG
 if [ $SYSTEM = system8 ]; then
-  CONFIG_IN=$O/$DEFCONFIG
+  # Keep the assembled file under a different name from the make target
+  # ($DEFCONFIG): otherwise make in $O sees an existing file and skips it.
+  rm -f "$O/$DEFCONFIG"
+  CONFIG_IN=$O/$DEFCONFIG.in
   cat "$PROJ/kernel/mac_se30_defconfig" "$PROJ/kernel/system8.config" > "$CONFIG_IN.new"
   if cmp -s "$CONFIG_IN.new" "$CONFIG_IN"; then
     rm "$CONFIG_IN.new"

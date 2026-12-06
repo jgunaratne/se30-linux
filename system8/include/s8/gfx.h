@@ -78,6 +78,9 @@ typedef struct {
 #define S8_BOLD		1	/* each glyph smeared one pixel right */
 #define S8_ITALIC	2	/* sheared; used for aliases */
 #define S8_UNDERLINE	4
+#define S8_OUTLINE	8	/* only the edge of each glyph; these two are */
+#define S8_SHADOW	16	/* drawn by s8_text_scaled alone: outlined, and
+				 * heavier below and to the right */
 
 /* ---- rectangles (rect.c) ---- */
 
@@ -202,6 +205,19 @@ void s8_text_fit(S8Surface *s, int x, int y, int width, const S8Font *font,
 /* The same, centered in the width. */
 void s8_text_center(S8Surface *s, int x, int y, int width, const S8Font *font,
 		    const char *text, int color, int style);
+/*
+ * Type for documents: text at scale times the size its font was drawn at,
+ * each of the font's pixels a square that many across, and in any of the
+ * styles. Slower than s8_text, which it hands plain work at scale 1 to.
+ * Returns the x after it.
+ */
+int s8_text_scaled(S8Surface *s, int x, int y, const S8Font *font,
+		   const char *text, int bytes, int color, int style,
+		   int scale);
+int s8_text_scaled_width(const S8Font *font, const char *text, int bytes,
+			 int style, int scale);
+/* How far one character moves the pen when drawn that way. */
+int s8_char_advance(const S8Font *font, unsigned code, int style, int scale);
 static inline int s8_font_height(const S8Font *font)
 {
 	return font->ascent + font->descent;

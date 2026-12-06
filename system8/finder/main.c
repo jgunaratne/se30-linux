@@ -165,6 +165,10 @@ void open_item(View *v, Item *item)
 	S8Rect from = view_item_on_screen(v, item);
 	S8Rect mid = s8_rect(s8_screen_w() / 2 - 150, s8_screen_h() / 2 - 100,
 			     300, 200);
+	/* The program that opens each kind of document. */
+	const char *opener = item->kind == K_TEXT ? "SimpleText" :
+			     item->kind == K_PAINT ? "Paint" :
+			     item->kind == K_WRITE ? "Write" : 0;
 
 	switch (item->kind) {
 	case K_FOLDER:
@@ -180,15 +184,40 @@ void open_item(View *v, Item *item)
 				 "what is running everything you see.", "");
 			break;
 		}
+		snprintf(app, sizeof(app), "%s/System Folder/Classic",
+			 strcmp(s8_root(), "/") ? s8_root() : "");
+		if (!strcmp(item->path, app)) {
+			complain("The Classic file cannot be opened directly: "
+				 "open a Classic Mac OS application instead, "
+				 "or use the Classic control panel.", "");
+			break;
+		}
+		s8_zoom(from, mid);
+		s8_launch(item->path, "");
+		break;
+	case K_MAC_APP:
+		if (!s8_classic()->enabled) {
+			snprintf(text, sizeof(text),
+				 "The Classic Mac OS application " LQ "%s" RQ
+				 " could not be opened, because Mac OS "
+				 "compatibility is turned off.", item->name);
+			complain(text,
+				 "Turn it on in the Classic control panel.");
+			break;
+		}
 		s8_zoom(from, mid);
 		s8_launch(item->path, "");
 		break;
 	case K_TEXT:
-		snprintf(app, sizeof(app), "%s/Applications/SimpleText",
-			 strcmp(s8_root(), "/") ? s8_root() : "");
+	case K_PAINT:
+	case K_WRITE:
+		snprintf(app, sizeof(app), "%s/Applications/%s",
+			 strcmp(s8_root(), "/") ? s8_root() : "", opener);
 		if (access(app, X_OK)) {
-			complain("SimpleText, which opens documents like this "
-				 "one, is not in the Applications folder.", "");
+			snprintf(text, sizeof(text), "%s, which opens "
+				 "documents like this one, is not in the "
+				 "Applications folder.", opener);
+			complain(text, "");
 			break;
 		}
 		s8_zoom(from, mid);

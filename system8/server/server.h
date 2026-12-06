@@ -99,6 +99,7 @@ struct Window {
 extern Client *clients;
 extern const char *s8_root;		/* the disk System 8 lives on */
 extern int quitting;
+extern S8ClassicCfg classic_cfg;
 
 /* What to put in front of "/System Folder" and the like: the disk's path,
  * or nothing when the disk is the root of everything. */
@@ -118,6 +119,8 @@ int pongs_in(uint32_t serial);
 int programs_starting(void);
 void look_changed(void);		/* the theme was replaced: tell all */
 void prefs_save(void);
+int classic_running_count(void);
+void classic_set(const S8ClassicCfg *cfg, int action);
 
 /* ---- screen.c ---- */
 extern S8Surface screen;		/* everything is drawn here first */
@@ -188,6 +191,7 @@ void wm_tick(uint32_t now);		/* animations; called often */
 int wm_next_tick(uint32_t now);		/* ms until it wants calling, or -1 */
 void wm_flush_motion(void);		/* send the latest pointer position */
 void wm_splash(int on);
+void wm_splash_progress(int pct, const char *msg);
 void wm_look(int look, int accent, int pattern);
 void wm_menu_took_mouse(void);
 void wm_cursor_changed(void);

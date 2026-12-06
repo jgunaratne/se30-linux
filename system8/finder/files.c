@@ -13,6 +13,7 @@
 #include <sys/statvfs.h>
 
 #include "finder.h"
+#include "s8/macbin.h"
 
 
 char trash_path[PATH_ROOM];
@@ -28,6 +29,9 @@ static const struct {
 	{ "Terminal", "terminal" },
 	{ "Calculator", "calculator" },
 	{ "Appearance", "appearance" },
+	{ "Classic", "classic" },
+	{ "Paint", "paint" },
+	{ "Write", "write" },
 };
 
 /* At the top of the disk System 8 runs from: the folders of the Linux
@@ -89,8 +93,14 @@ const char *kind_name(const Item *item)
 		return "Trash";
 	case K_APP:
 		return "application program";
+	case K_MAC_APP:
+		return "Classic Mac OS application";
 	case K_TEXT:
 		return "SimpleText document";
+	case K_PAINT:
+		return "Paint document";
+	case K_WRITE:
+		return "Write document";
 	}
 	return "document";
 }
@@ -140,33 +150,55 @@ void disk_space(const char *path, long long *total, long long *avail)
 
 /* ---- reading a folder ---- */
 
-/* Whether a file is one a person could read: by its name, or failing
- * that by what it starts with. */
-static int is_text(const char *path, const char *name)
+/*
+ * What kind of document a file is. There is nothing on this disk that says
+ * which program made a file, as there is on a Macintosh's own; so it is
+ * told by its name, or failing that by how it begins:
+ *
+ *   Write's documents begin "{\rtf";
+ *   Paint's begin with four bytes that say 0, 2 or 3 and have nothing in
+ *   the last 204 of their first 512, or have come through MacBinary and
+ *   say PNTG where that keeps a file's type;
+ *   anything else that a person could read is text.
+ */
+static int kind_of(const char *path, const char *name, long long size)
 {
 	static const char *const endings[] = {
 		".txt", ".text", ".md", ".c", ".h", ".sh", ".conf", ".log",
 		".html", ".py",
 	};
 	const char *dot = strrchr(name, '.');
-	unsigned char buf[256];
+	unsigned char buf[512];
 	unsigned i;
 	int fd, n;
 
 	if (dot) {
 		for (i = 0; i < sizeof(endings) / sizeof(endings[0]); i++)
 			if (!strcasecmp(dot, endings[i]))
-				return 1;
+				return K_TEXT;
 	}
 	fd = open(path, O_RDONLY | O_CLOEXEC);
 	if (fd < 0)
-		return 0;
+		return K_DOC;
 	n = read(fd, buf, sizeof(buf));
 	close(fd);
+	if (n >= 5 && !memcmp(buf, "{\\rtf", 5))
+		return K_WRITE;
+	if (n == (int)sizeof(buf) && size >= 512 + 2 * 720 && !buf[0]) {
+		if (buf[1] >= 1 && buf[1] <= 63 && !buf[74] && !buf[82] &&
+		    !memcmp(buf + 65, "PNTG", 4))
+			return K_PAINT;
+		for (i = 308; i < sizeof(buf) && !buf[i]; i++)
+			;
+		if (i == sizeof(buf) && !buf[1] && !buf[2] && buf[3] <= 3)
+			return K_PAINT;
+	}
+	if (n > 256)
+		n = 256;
 	for (i = 0; (int)i < n; i++)
 		if (buf[i] < 9 || (buf[i] > 13 && buf[i] < 32 && buf[i] != 27))
-			return 0;
-	return n >= 0;
+			return K_DOC;
+	return n >= 0 ? K_TEXT : K_DOC;
 }
 
 static void set_icons(Item *item)
@@ -222,9 +254,21 @@ static void set_icons(Item *item)
 				item->small = icon;
 		}
 		break;
+	case K_MAC_APP:
+		item->icon = &s8_icon_classic_app;
+		item->small = &s8_icon_classic_app_small;
+		break;
 	case K_TEXT:
 		item->icon = &s8_icon_text;
 		item->small = &s8_icon_text_small;
+		break;
+	case K_PAINT:
+		item->icon = &s8_icon_paint_doc;
+		item->small = &s8_icon_paint_doc_small;
+		break;
+	case K_WRITE:
+		item->icon = &s8_icon_write_doc;
+		item->small = &s8_icon_write_doc_small;
 		break;
 	}
 }
@@ -345,8 +389,10 @@ void items_load(View *v)
 			kind = K_FOLDER;
 		else if (S_ISREG(st.st_mode) && (st.st_mode & 0111))
 			kind = K_APP;
-		else if (S_ISREG(st.st_mode) && is_text(path, name))
-			kind = K_TEXT;
+		else if (S_ISREG(st.st_mode) && s8_mac_is_app(path))
+			kind = K_MAC_APP;
+		else if (S_ISREG(st.st_mode))
+			kind = kind_of(path, name, st.st_size);
 		item = add_item(v, name, path, kind);
 		if (!item)
 			break;
@@ -466,7 +512,8 @@ static int is_vital(const char *path)
 	if (strncmp(path, folder, len))
 		return 0;
 	return !path[len] || !strcmp(path + len, "/System") ||
-	       !strcmp(path + len, "/Finder");
+	       !strcmp(path + len, "/Finder") ||
+	       !strcmp(path + len, "/Classic");
 }
 
 int file_new_folder(const char *dir, char *made, int room, char *err)

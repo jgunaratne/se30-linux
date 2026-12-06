@@ -7,6 +7,7 @@
 #include <sys/utsname.h>
 
 #include "finder.h"
+#include "s8/macbin.h"
 
 #define ABOUT_W		368
 #define ROWS_Y		84
@@ -116,11 +117,11 @@ static void about_draw(S8Window *w, S8Surface *s, S8Rect dirty)
 	int i, x = 196, half = w->w / 2;
 
 	s8_fill(s, dirty, t->face);
-	s8_icon(s, 12, 12, &s8_icon_fish_large);
-	s8_text(s, 86, 22, font, "System 8", t->text, 0);
-	s8_text(s, 86, 36, small, "Mackerel Linux for 68k Macintosh", t->text,
+	s8_icon(s, 16, 10, &s8_icon_mac_se30);
+	s8_text(s, 68, 22, font, "System 8 (Copland)", t->text, 0);
+	s8_text(s, 68, 36, small, "Mackerel Linux for 68k Macintosh", t->text,
 		0);
-	s8_text_fit(s, 86, 48, w->w - 96, small, machine, t->text, 0);
+	s8_text_fit(s, 68, 48, w->w - 78, small, machine, t->text, 0);
 	/* How much memory there is, and how much of it is free. */
 	with_commas(total_kb, text, sizeof(text));
 	s8_text(s, 12, 68, small, "Built-in Memory:", t->text, S8_BOLD);
@@ -198,8 +199,8 @@ void info_tick(void)
 typedef struct {
 	const S8Icon *icon;
 	char name[80];
-	char label[5][16];
-	char value[5][200];
+	char label[6][16];
+	char value[6][200];
 	int lines;
 } Info;
 
@@ -302,6 +303,24 @@ void info_open(const Item *item)
 		format_date(item->mtime, text, sizeof(text));
 		if (item->kind != K_TRASH)
 			add_line(info, "Modified:", text);
+		if (item->kind == K_MAC_APP) {
+			S8MacInfo mi;
+
+			if (s8_mac_probe(item->path, &mi)) {
+				char tc[5], cc[5];
+
+				s8_fourcc_str(mi.type, tc);
+				s8_fourcc_str(mi.creator, cc);
+				if (mi.version[0])
+					snprintf(text, sizeof(text),
+						 "%s / %s  (%s)", tc, cc,
+						 mi.version);
+				else
+					snprintf(text, sizeof(text),
+						 "%s / %s", tc, cc);
+				add_line(info, "Type:", text);
+			}
+		}
 	}
 	snprintf(title, sizeof(title), "%.50s Info", item->name);
 	w = s8_window_new(S8_WIN_DOCUMENT, S8_WF_CLOSE | S8_WF_COLLAPSE,

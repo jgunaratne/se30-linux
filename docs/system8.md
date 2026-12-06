@@ -12,9 +12,11 @@ other half: what you look at.
 
 ![The desktop](system8-desktop.png)
 
-This is not Mac OS and runs no Macintosh programs. The fonts, the icons and
-every line of code were made for it; the appearance is Copland's and Mac
-OS 8's by imitation, not by copying.
+The fonts, the icons and every line of code were made for it; the
+appearance is Copland's and Mac OS 8's by imitation, not by copying.
+Clean-room 68k Mac OS binary and Toolbox API compatibility ("Classic")
+is built in and can be switched on or off at any time in the Classic
+control panel.
 
 ## What is there
 
@@ -29,10 +31,24 @@ OS 8's by imitation, not by copying.
   folders, the Trash, Get Info, About This Computer. Anything big it copies
   behind the scenes: a window says how far the copy has got, and the Finder
   goes on doing what it is asked.
-* **SimpleText**, which edits text; **Terminal**, a window onto the Linux
-  underneath; **Calculator**; and **Appearance**, which switches among four
-  looks while everything is running: Platinum, Hi-Tech, Gizmo, and plain
-  black and white.
+* **SimpleText**, which edits plain text; **Paint**, a black-and-white
+  bitmap painting program; **Write**, a word processor with styled text and
+  a ruler; **Terminal**, a window onto the Linux underneath; **Calculator**;
+  **Appearance**, which switches among four looks while everything is
+  running: Platinum, Hi-Tech, Gizmo, and plain black and white; and
+  **Classic**, the control panel that turns 68k Mac OS binary and API
+  compatibility on or off, sets per-app memory and Gestalt system version,
+  lists running Classic applications, and stops them.
+* **Classic Mac OS compatibility** (`System Folder/Classic` and `libmacos.a`):
+  a clean-room 68000/68020 interpreter, Segment Loader (`CODE 0` / `_LoadSeg`),
+  Resource Manager, guest Memory Manager, and Line-A (`0xAxxx`) Toolbox & OS
+  trap dispatcher bridged directly onto System 8 windows, menus, controls,
+  dialogs, QuickDraw and clipboard. Loads MacBinary II/III, Linux HFS
+  `<file>/rsrc`, AppleDouble (`._*`), and raw resource fork binaries, with
+  no Apple ROM required. Sample 68000 binaries (`Classic Sketch` and
+  `Mac Info 68k`) live in `Applications/Classic Applications`. Native C
+  programs can also compile directly against `system8/include/macos/` and
+  `libmacos.a`.
 
 On a screen with one bit per pixel, which is what an SE/30 has, everything
 is drawn in black and white, and comes out looking like System 7.
@@ -92,9 +108,12 @@ is what the Finder shows of it:
 ```
 System Folder/System              the window server
 System Folder/Finder
-System Folder/Apple Menu Items/   what the menu under the fish lists
-System Folder/Preferences/        the appearance that was chosen
-Applications/                     SimpleText, Terminal, Calculator, Appearance
+System Folder/Classic             the 68k Mac OS binary runner
+System Folder/Apple Menu Items/   what the Apple menu lists
+System Folder/Preferences/        Appearance and Classic preferences
+Applications/                     SimpleText, Paint, Write, Terminal,
+                                  Calculator, Appearance, Classic
+Applications/Classic Applications/ sample 68000 MacBinary APPL binaries
 Documents/
 Read Me
 ```
@@ -104,19 +123,40 @@ anything whose name starts with a period. Terminal shows it all.
 
 ### Starting up
 
-The kernel is the plain system's with one thing added
-(`kernel/system8.config`): the mouse and keyboard as events a program can
-read. It still carries a root filesystem inside itself and starts from
-that, in memory. The first program it runs there, `/init`, is `ontodisk`
-(`tools/ontodisk.c`). It looks for a disk with a System Folder on it, and
-if it finds one makes that disk the root filesystem and deletes the copy in
-memory, which gives back some 700 KB: a good deal, on a machine with 8 MB.
-Then `init` on the disk carries on: the usual start-up, the other disks
-mounted under `/Volumes` by `volumes` (Macintosh ones too, to be read), and
-on the Mac's screen, where the plain system has a shell, the window server.
+![Welcome to Macintosh boot screen](system8-boot.png)
 
-If no such disk is found, nothing is lost: the system stays in memory and
-is the plain one, with its shell on the screen.
+Instead of scrolling kernel text on a black screen, System 8 starts with a
+"Welcome to Macintosh" boot screen and progress bar shared across every
+stage (`boot/splash.h`):
+
+1. **Stage 2 boot loader** (`boot/stage2.c`, built with `FLAGS=splash` on
+   System 8 disks) draws the card over the classic 50% gray screen and
+   advances the bar while reading and unpacking the kernel. Passing
+   `verbose` or `pause` switches back to the diagnostic text loader.
+2. **Linux kernel** (`kernel/system8.config`) builds without
+   `CONFIG_EARLY_PRINTK` or `CONFIG_LOGO`, enables
+   `CONFIG_FRAMEBUFFER_CONSOLE_DEFERRED_TAKEOVER`, and puts kernel messages
+   on the modem port (`console=ttyS0,9600 quiet`) so the framebuffer stays
+   untouched until a graphical program—or the fallback shell—claims it.
+   `CONFIG_INPUT_EVDEV` exposes the mouse and keyboard as input events.
+3. **Early userspace** (`/init`, which is `ontodisk` in `tools/ontodisk.c`,
+   followed by `volumes` in `tools/volumes.c`) still starts from the
+   initramfs in memory. Once it finds a disk with a System Folder on it, it
+   advances the progress bar (drawing the full boot screen first when QEMU
+   loads the kernel directly without the ROM loader), makes that disk the
+   root filesystem and deletes the copy in memory—giving back some 700 KB, a
+   good deal on an 8 MB machine. `init` on the disk then runs start-up,
+   mounts any other disks under `/Volumes` (Macintosh HFS ones read-only),
+   and starts the window server.
+4. **The window server** (`server/wm.c`) keeps the same "Welcome to
+   Macintosh" card in place while advancing the bar as the Finder connects,
+   then reveals the desktop and menu bar once the Finder opens its desktop
+   window.
+
+If no disk with a System Folder is found, nothing is lost: the system stays
+in memory and `/sbin/system8-session` prints a notice on `tty1`, which
+triggers deferred framebuffer console takeover and opens the plain root
+shell on the screen.
 
 The window server ends with a status that says why. `Shut Down` and
 `Restart` in the Finder's Special menu become `poweroff` and `reboot`
@@ -163,15 +203,60 @@ at all. The Finder is started by the server and started again if it ends.
 
 A program is an ordinary Linux program linked with the library in `lib/`
 (`include/s8/app.h`): windows, events, menus, and controls drawn in the
-current appearance. Each of those in `apps/` is one file and is the best
-description of how to write another. `apps/calculator/main.c` is the
-shortest.
+current appearance. Each directory under `apps/` with a `name` file is one
+program; smaller ones are a single file (`apps/calculator/main.c` is the
+shortest), and Paint and Write are split into a few files each.
 
 A program says which parts of a window have changed and draws those again,
 no more. A few such parts are kept apart, so that a caret here and a scroll
-bar there do not cost everything between them; SimpleText goes further, and
-at a key lays out only the paragraph it is in and draws only the lines that
-came out different.
+bar there do not cost everything between them; SimpleText and Write go
+further, laying out only the paragraphs a change touched and drawing only
+the lines that came out different.
+
+### Paint
+
+A black-and-white bitmap painting program on a fixed page of 576 by 720
+pixels (8 by 10 inches at 72 pixels to the inch, `apps/paint/`). Down the
+left are twenty tools — lasso, marquee, hand, text, paint bucket, spray can,
+brush, pencil, line, eraser, and framed or filled rectangles, rounded
+rectangles, ovals, freehand shapes and polygons — with four line widths
+below them and thirty-eight patterns along the bottom. Selections float
+while moved and can be cut, copied, pasted, inverted, filled, flipped or
+rotated; Goodies offers an 8-pixel grid, five brush shapes and 8× FatBits
+magnification; one level of Undo swaps back and forth.
+
+![Paint on QEMU's Quadra 800](system8-paint.png)
+
+Pictures are kept in MacPaint's format: a 512-byte header carrying the
+patterns followed by 720 PackBits-compressed rows, so files open in either
+program and exchange with Netpbm's `macptopbm` and `pbmtomacp`. MacBinary-
+wrapped files are read as well.
+
+### Write
+
+A word processor (`apps/write/`) with a fixed six-inch column under a ruler.
+Type can use the three built-in fonts (`Small`, `System`, `Fixed Width`) at
+regular or double size (`lib/text.c` scales the bitmap fonts and draws
+outline and shadow styles), in plain, bold, italic, underline, outline or
+shadow. Paragraphs have left, center, right or justified alignment, single,
+one-and-a-half or double line spacing, and left, first-line and right
+indents set from the Format menu or by dragging the markers on the ruler.
+Search provides Find, Find Again and Change All; Undo takes back the last
+operation or typing run; Copy and Paste keep styles inside Write while still
+sharing plain text with other programs through the server's clipboard.
+
+![Write on QEMU's Quadra 800](system8-write.png)
+
+Both pictures above are of the Macintosh programs at work on QEMU's Quadra
+800's screen.
+
+Write keeps its documents as a portable subset of Rich Text Format (RTF) and
+reads RTF written by other word processors, ignoring features it does not
+display. Plain-text files open into an untitled document so they are not
+overwritten with RTF unasked; File > Save As Text writes plain UTF-8. The
+Finder tells Paint pictures, Write documents and plain text apart by looking
+at the first bytes of a file rather than its name, gives each its own icon,
+and opens it in the matching program.
 
 ### Copying
 
@@ -217,7 +302,14 @@ program had caught up, by the Mac's own clock.
 
 ## What has been tested
 
-Two tests, both run by `test/all.sh`.
+Three tests cover System 8, all run by `test/all.sh`.
+
+`test/unit.sh` includes two C unit tests (`test/paint_test.c` and
+`test/write_test.c`) built with AddressSanitizer and UndefinedBehaviorSanitizer
+where the compiler has them: they check Paint's packed 1-bit drawing,
+blitting, flood fill, lasso tightening and PackBits files, and Write's style
+runs, paragraph formats, UTF-8 cleaning and RTF reader/writer, against slow
+reference models and fuzz inputs.
 
 `test/system8_host_test.py` runs everything above the kernel on this
 machine, with the compiler's checks for memory and arithmetic mistakes
@@ -226,16 +318,23 @@ built in, on two screens: 640 by 480 in 256 colors, and an SE/30's 512 by
 the back door and checks what files and windows there are afterwards:
 folders made, renamed, copied, dragged and thrown away; a big file copied
 while the Finder opens a window, and a copy stopped half way; text typed,
-saved, copied from one program and pasted in another; windows moved, zoomed
-and rolled up; the appearance changed under running programs; the Finder
-killed in the middle of a copy, and back again with nothing half made left
-behind.
+saved, copied from one program and pasted in another; Paint opened from a
+picture's icon, its tools, Undo, selections, FatBits, Save As and (when
+installed) Netpbm `macptopbm`/`pbmtomacp` interoperability; Write opened
+from an RTF icon, its fonts, styles, ruler buttons and markers, Undo,
+styled Copy/Paste, Find, Change All, Save As Text and plain-text import;
+windows moved, zoomed and rolled up; the appearance changed under running
+programs; Paint and Write fitting on the 512 by 342 1-bit screen; and the
+Finder killed in the middle of a copy, and back again with nothing half made
+left behind.
 
 It looks at the screen as well. Programs and the server draw only what has
-changed, SimpleText lays out only the paragraph that was typed in, and
-outlines are put straight onto the screen and taken off it again: so at a
-number of points the test has everything laid out and drawn afresh, and the
-screen has to be, pixel for pixel, as it was.
+changed, SimpleText and Write lay out only the paragraphs that were changed
+(Write also checks its incremental layout against a full relayout on every
+edit under `S8_SELF_CHECK=1`), and outlines are put straight onto the screen
+and taken off it again: so at a number of points the test has everything
+laid out and drawn afresh, and the screen has to be, pixel for pixel, as it
+was.
 
 A third run has a second disk on the desktop, which on this machine is a
 folder on another filesystem. What is dragged to it is copied and stays
@@ -251,8 +350,10 @@ several ways:
   on its keyboard; the Finder duplicates a file of 300 KB, which it does by
   way of a process of its own; Terminal is started from the Finder and runs
   what is typed into its window; a shell that spins for ever in that window
-  does not stop the Finder answering its menus; Shut Down powers the machine
-  off.
+  does not stop the Finder answering its menus; Paint draws a rectangle,
+  pours a pattern into it and saves a file verified pixel for pixel; Write
+  sets styled text and paragraph alignment and saves Rich Text verified on
+  the host; Shut Down powers the machine off.
 * from the Quadra's ROM, through the boot loader, with 8 MB of memory. The
   desktop comes up, the Macintosh partition on the disk is mounted beside
   the System 8 one, and with the Finder and SimpleText running about 1.5 MB
@@ -303,20 +404,26 @@ The machine is QEMU's Quadra 800 with 8 MB, and the screen is an SE/30's:
 
 | | at 1.95 million a second | at 3.9 million |
 |---|---|---|
-| from the kernel starting to the desktop | 27.1 | 13.5 |
-| open the disk's window | 0.97 | 0.40 |
-| select an icon in it | 0.26 | 0.09 |
+| from the kernel starting to the desktop | 27.0 | 13.5 |
+| open the disk's window | 0.96 | 0.41 |
+| select an icon in it | 0.25 | 0.09 |
 | open a menu | 0.23 | 0.10 |
 | move the window: each step of the hand | 0.08 | 0.03 |
 | let go of it | 0.42 | 0.16 |
 | zoom it to fill the screen | 1.35 | 0.55 |
-| close it | 0.62 | 0.31 |
-| open Read Me, which starts SimpleText | 2.04 | 0.81 |
-| type a character into it | 0.19 | 0.08 |
-| a page down | 0.68 | 0.31 |
+| close it | 0.63 | 0.31 |
+| open Read Me, which starts SimpleText | 2.03 | 0.82 |
+| type a character into it | 0.18 | 0.07 |
+| a page down | 0.68 | 0.30 |
 | another window of SimpleText | 1.10 | 0.48 |
-| duplicate Read Me, 3 K | 0.81 | 0.36 |
-| duplicate the folder Applications, 384 K | 7.77 | 3.09 |
+| start Paint | 3.88 | 1.41 |
+| Paint: draw a rectangle | 0.35 | 0.15 |
+| Paint: pour a pattern into it | 0.55 | 0.21 |
+| start Write | 2.44 | 0.92 |
+| Write: type a character | 0.28 | 0.14 |
+| Write: make a word bold | 0.40 | 0.22 |
+| duplicate Read Me, 3 K | 0.85 | 0.43 |
+| duplicate the folder Applications, 730 K | 11.72 | 4.47 |
 
 Each is from the click or the key until every program has caught up and
 nothing on the screen is moving. Finding that out costs 0.06 s by itself
@@ -369,8 +476,15 @@ real thing.
   copy cut short with no chance to clear up, by the power going off, say,
   leaves what it had made under a name that starts `.copy-`, which the
   Finder does not show.
-* SimpleText and Terminal ask for a file by having its name typed: there
-  is no dialog for finding one. Terminal's text cannot be selected.
+* SimpleText, Paint, Write and Terminal ask for a file by having its name
+  typed: there is no dialog for finding one. Terminal's text cannot be
+  selected.
+* Paint and Write each keep one document open at a time, and neither prints
+  nor breaks documents into pages. The server's clipboard carries plain text
+  only: Write keeps styles on its own clipboard while the server's text
+  matches, and Paint keeps copied picture pieces to itself. Write has three
+  fonts at two sizes (regular and double), and Paint's text tool turns typed
+  text into bitmap pixels once you finish typing.
 * Menus do not have submenus.
 * The disk is an ext2 filesystem and nothing on it checks one. Shut Down
   and Restart leave it clean; switching off does not. Linux mounts it all
@@ -391,7 +505,10 @@ system8/
   lib/          the library every program links with
   server/       the window server
   finder/       the Finder
-  apps/         the other programs, one folder each
+  classic/      the 68k Mac OS binary runner (CPU, Memory, Resources, Line-A traps)
+  macos/        shared QuickDraw rasterizer and C Mac OS Toolbox API (libmacos.a)
+  classic_apps/ sample 68000 MacBinary APPL source and resource specs
+  apps/         the other programs, one folder each (including the Classic control panel)
   fonts/        the three typefaces, drawn as text
   icons/        icons, pointers and desktop patterns, drawn as text
   tools/        mkassets.py turns those into C; mkvolume.py makes the disk;

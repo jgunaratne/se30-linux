@@ -33,6 +33,7 @@
 #include <stdarg.h>
 #include <sys/mount.h>
 
+#include "bootsplash.h"
 #include "disks.h"
 
 #define OWN_INIT	"/sbin/init"
@@ -174,6 +175,7 @@ static int onto(const char *new_root, char **init)
 			close(fd);
 	}
 	settle(1);
+	bootsplash_update(72, "Starting System 8\xE2\x80\xA6");
 	execv(init[0], init);
 	fprintf(stderr, "ontodisk: could not run %s: %s\n", init[0],
 		strerror(errno));
@@ -202,6 +204,8 @@ static void find_disk(void)
 			    !access(MOUNT_POINT OWN_INIT, X_OK)) {
 				say("System 8 is on %s: carrying on from "
 				    "there", dev);
+				bootsplash_update(60,
+					"Starting System 8\xE2\x80\xA6");
 				onto(MOUNT_POINT, init);
 				return;		/* it said why not */
 			}

@@ -38,6 +38,7 @@ enum {
 	S8_EV_LOOK,		/* the appearance changed */
 	S8_EV_DRAG_OVER,	/* something dragged is over window, or 0 */
 	S8_EV_DROP,		/* ...and was let go there */
+	S8_EV_CLASSIC,		/* classic compatibility settings changed */
 };
 
 typedef struct {
@@ -178,6 +179,9 @@ void s8_launch(const char *path, const char *arg);
 /* An S8_EV_APP for the program called app ("" for the Finder). */
 void s8_send(const char *app, int what, const char *text);
 void s8_look(int look, int accent, int pattern);
+const S8ClassicCfg *s8_classic(void);
+int s8_classic_running(void);
+void s8_classic_set(const S8ClassicCfg *cfg, int action);
 void s8_shut_down(int how);	/* S8_SHUT_DOWN or S8_RESTART */
 /* The programs that are running. Returns how many. */
 int s8_apps(S8Apps *apps);

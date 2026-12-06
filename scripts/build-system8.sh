@@ -61,6 +61,7 @@ cp -a "$SRC/volume/." "$V/"
 
 install -m 755 "$O/bin/WindowServer" "$V/System Folder/System"
 install -m 755 "$O/bin/Finder" "$V/System Folder/Finder"
+install -m 755 "$O/bin/ClassicRunner" "$V/System Folder/Classic"
 # Every directory under apps/ is a program for the Applications folder; one
 # with a file "menu" is also listed under the system's menu, as an alias.
 for dir in "$SRC"/apps/*/; do
@@ -73,6 +74,26 @@ for dir in "$SRC"/apps/*/; do
 done
 if [ $TARGET = m68k ]; then
   find "$V" -type f -perm -100 -exec "${CROSS}strip" {} +
+fi
+
+# Genuine 68000 Classic Mac OS MacBinary II applications, built when a 68k
+# cross-compiler is available. They are architecture-independent 68k Mac
+# binaries and run identically under both the host and m68k Classic runners.
+CLASSIC_CC=
+for cand in "${KCROSS}gcc" "${UCROSS}gcc"; do
+  if command -v "$cand" >/dev/null 2>&1; then
+    CLASSIC_CC=$cand
+    break
+  fi
+done
+if [ -n "$CLASSIC_CC" ] && [ -d "$SRC/classic_apps" ]; then
+  mkdir -p "$V/Applications/Classic Applications"
+  for spec in "$SRC"/classic_apps/*.json; do
+    [ -f "$spec" ] || continue
+    cname=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["name"])' "$spec")
+    python3 "$SRC/tools/mkclassic.py" "$spec" \
+      "$V/Applications/Classic Applications/$cname" "$CLASSIC_CC"
+  done
 fi
 
 echo "System 8 for $TARGET, in $V:"

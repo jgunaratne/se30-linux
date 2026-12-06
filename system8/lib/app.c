@@ -32,6 +32,8 @@ static int sock = -1;
 static int server_gone;
 static S8Welcome welcome;
 static S8Theme theme;
+static S8ClassicCfg classic_cfg;
+static int classic_running;
 static S8Window *windows;
 static uint32_t next_id = 1;
 static int quit;
@@ -217,6 +219,8 @@ int s8_init(const char *name, const char *icon, int flags)
 	}
 	memcpy(&welcome, msg->m.bytes, sizeof(welcome));
 	theme = welcome.theme;
+	classic_cfg = welcome.classic;
+	classic_running = welcome.classic_running;
 	free(msg);
 	return 0;
 }
@@ -224,6 +228,16 @@ int s8_init(const char *name, const char *icon, int flags)
 const S8Theme *s8_theme(void)
 {
 	return &theme;
+}
+
+const S8ClassicCfg *s8_classic(void)
+{
+	return &classic_cfg;
+}
+
+int s8_classic_running(void)
+{
+	return classic_running;
 }
 
 int s8_screen_w(void)
@@ -700,6 +714,15 @@ static int translate(const Msg *msg, S8Event *ev)
 		ev->type = S8_EV_LOOK;
 		return 1;
 	}
+	case S8_S_CLASSIC: {
+		S8ClassicState m;
+
+		memcpy(&m, msg->m.bytes, sizeof(m));
+		classic_cfg = m.cfg;
+		classic_running = m.running;
+		ev->type = S8_EV_CLASSIC;
+		return 1;
+	}
 	case S8_S_DRAG: {
 		S8DragEvent m;
 
@@ -1071,6 +1094,15 @@ void s8_look(int look, int accent, int pattern)
 {
 	S8LookSet m = { { S8_C_LOOK, sizeof(m) }, look, accent, pattern, 0 };
 
+	post(&m, -1);
+}
+
+void s8_classic_set(const S8ClassicCfg *cfg, int action)
+{
+	S8ClassicSet m = { { S8_C_CLASSIC_SET, sizeof(m) } };
+
+	m.cfg = cfg ? *cfg : classic_cfg;
+	m.action = action;
 	post(&m, -1);
 }
 

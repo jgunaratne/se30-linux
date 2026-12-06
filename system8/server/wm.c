@@ -18,6 +18,8 @@
 #include <sys/stat.h>
 
 #include "server.h"
+#define SPLASH_LAYOUT_ONLY
+#include "splash.h"
 
 #define BOX		11	/* close, zoom and roll-up boxes */
 #define ALERT_BORDER	5
@@ -33,6 +35,8 @@ Client *active_client;
 static S8Region damage;
 static S8Region desk_vis;	/* where no window is */
 static int splash;
+static int splash_pct;
+static char splash_msg[64];
 
 /* What the mouse is in the middle of. */
 enum {
@@ -452,24 +456,106 @@ static void paint_window(const Window *w, S8Rect r)
 
 static void paint_splash(void)
 {
-	const S8Theme *t = &theme;
 	const S8Font *font = s8_font_system();
-	S8Rect box = s8_rect((screen.w - 300) / 2, (screen.h - 110) / 2, 300,
-			     110);
-	S8Rect in = s8_rect_inset(box, 1, 1);
+	const S8Font *small = s8_font_small();
+	int mono = screen_depth < 8 || theme.mono;
+	int bx = (screen.w - SPLASH_BOX_W) / 2;
+	int by = (screen.h - SPLASH_BOX_H) / 2;
+	int ix = bx + SPLASH_INSET;
+	int iy = by + SPLASH_INSET;
+	int iw = SPLASH_INNER_W;
+	int ih = SPLASH_INNER_H;
+	int px = ix + (iw - SPLASH_BAR_W) / 2;
+	int py = iy + SPLASH_BAR_Y;
+	int in_w = SPLASH_BAR_W - 2;
+	int in_h = SPLASH_BAR_H - 2;
+	int pct = splash_pct < 0 ? 0 : splash_pct > 100 ? 100 : splash_pct;
+	int fill = in_w * pct / 100;
+	int title_len = (int)strlen(SPLASH_TITLE_TEXT);
+	int tw;
 
-	s8_fill(&screen, in, t->face);
-	s8_frame(&screen, box, t->frame);
-	s8_vline(&screen, box.x + box.w, box.y + 2, box.h - 1, t->drop);
-	s8_hline(&screen, box.x + 2, box.y + box.h, box.w - 1, t->drop);
-	if (!t->mono)
-		s8_bevel(&screen, in, t->light, t->shadow);
-	s8_icon(&screen, box.x + (box.w - s8_icon_fish_large.w) / 2,
-		box.y + 16, &s8_icon_fish_large);
-	s8_text_center(&screen, box.x, box.y + 72, box.w, font,
-		       "Welcome to System 8", t->text, 0);
-	s8_text_center(&screen, box.x, box.y + 92, box.w, s8_font_small(),
-		       "Starting up\xE2\x80\xA6", t->text, 0);
+	/* Drop shadow. */
+	s8_fill(&screen, s8_rect(bx + 2, by + SPLASH_BOX_H, SPLASH_BOX_W, 2),
+		S8_BLACK);
+	s8_fill(&screen, s8_rect(bx + SPLASH_BOX_W, by + 2, 2, SPLASH_BOX_H),
+		S8_BLACK);
+
+	if (mono) {
+		s8_fill(&screen, s8_rect(bx, by, SPLASH_BOX_W, SPLASH_BOX_H),
+			S8_WHITE);
+		s8_frame(&screen, s8_rect(bx, by, SPLASH_BOX_W, SPLASH_BOX_H),
+			 S8_BLACK);
+		s8_frame(&screen, s8_rect(bx + 3, by + 3, SPLASH_BOX_W - 6,
+					  SPLASH_BOX_H - 6), S8_BLACK);
+		s8_frame(&screen, s8_rect(bx + 4, by + 4, SPLASH_BOX_W - 8,
+					  SPLASH_BOX_H - 8), S8_BLACK);
+	} else {
+		int hi = s8_gray(0xEE), face = s8_gray(0xDD);
+		int dark = s8_gray(0xAA), shad = s8_gray(0x88);
+
+		s8_frame(&screen, s8_rect(bx, by, SPLASH_BOX_W, SPLASH_BOX_H),
+			 S8_BLACK);
+		s8_fill(&screen, s8_rect(bx + 1, by + 1, SPLASH_BOX_W - 2,
+					 SPLASH_BOX_H - 2), face);
+		s8_bevel(&screen, s8_rect(bx + 1, by + 1, SPLASH_BOX_W - 2,
+					  SPLASH_BOX_H - 2), S8_WHITE, shad);
+		s8_bevel(&screen, s8_rect(bx + 2, by + 2, SPLASH_BOX_W - 4,
+					  SPLASH_BOX_H - 4), hi, dark);
+		s8_frame(&screen, s8_rect(bx + 6, by + 6, SPLASH_BOX_W - 12,
+					  SPLASH_BOX_H - 12), S8_BLACK);
+		s8_fill(&screen, s8_rect(ix, iy, iw, ih), S8_WHITE);
+	}
+
+	s8_icon(&screen, ix + (iw - s8_icon_finder.w) / 2,
+		iy + SPLASH_ICON_Y, &s8_icon_finder);
+	tw = s8_text_scaled_width(font, SPLASH_TITLE_TEXT, title_len, 0, 2);
+	s8_text_scaled(&screen, ix + (iw - tw) / 2,
+		       iy + SPLASH_TITLE_Y + font->ascent * 2 - 1, font,
+		       SPLASH_TITLE_TEXT, title_len, S8_BLACK, 0, 2);
+	s8_text_center(&screen, ix, iy + SPLASH_SUB_Y + font->ascent - 1, iw,
+		       font, SPLASH_SUB_TEXT,
+		       mono ? S8_BLACK : s8_rgb(0x66, 0x66, 0x99), 0);
+
+	if (mono) {
+		s8_frame(&screen, s8_rect(px, py, SPLASH_BAR_W, SPLASH_BAR_H),
+			 S8_BLACK);
+		s8_fill(&screen, s8_rect(px + 1, py + 1, in_w, in_h),
+			s8_gray(0xAA));
+		if (fill > 0)
+			s8_fill(&screen, s8_rect(px + 1, py + 1, fill, in_h),
+				S8_BLACK);
+	} else {
+		int mid = s8_gray(0xCC), shad = s8_gray(0x88);
+		int lavl = s8_rgb(0xCC, 0xCC, 0xFF);
+		int lavm = s8_rgb(0x99, 0x99, 0xFF);
+		int lavd = s8_rgb(0x66, 0x66, 0xCC);
+
+		s8_bevel(&screen, s8_rect(px - 1, py - 1, SPLASH_BAR_W + 2,
+					  SPLASH_BAR_H + 2), shad, S8_WHITE);
+		s8_frame(&screen, s8_rect(px, py, SPLASH_BAR_W, SPLASH_BAR_H),
+			 S8_BLACK);
+		s8_fill(&screen, s8_rect(px + 1, py + 1, in_w, in_h), mid);
+		s8_hline(&screen, px + 1, py + 1, in_w, shad);
+		s8_vline(&screen, px + 1, py + 1, in_h, shad);
+		if (fill > 0) {
+			s8_fill(&screen, s8_rect(px + 1, py + 1, fill, in_h),
+				lavm);
+			s8_bevel(&screen, s8_rect(px + 1, py + 1, fill, in_h),
+				 lavl, lavd);
+			if (fill > 3)
+				s8_hline(&screen, px + 2, py + 3, fill - 3,
+					 lavl);
+			if (fill < in_w)
+				s8_vline(&screen, px + 1 + fill, py + 1, in_h,
+					 S8_BLACK);
+		}
+	}
+
+	if (splash_msg[0])
+		s8_text_center(&screen, ix,
+			       iy + SPLASH_MSG_Y + small->ascent - 1, iw,
+			       small, splash_msg,
+			       mono ? S8_BLACK : s8_gray(0x55), 0);
 }
 
 /* The corners of the screen, rounded off as a Mac's are. */
@@ -497,6 +583,15 @@ void wm_paint(void)
 		S8Rect d = damage.rects[i];
 		S8Rect old;
 
+		if (splash) {
+			old = s8_clip(&screen, d);
+			s8_fill_pattern(&screen, d, &s8_pattern_desk_gray);
+			paint_splash();
+			paint_corners();
+			s8_clip(&screen, old);
+			screen_dirty(d);
+			continue;
+		}
 		for (w = front; w; w = w->below) {
 			if (!w->visible)
 				continue;
@@ -514,8 +609,6 @@ void wm_paint(void)
 				continue;
 			old = s8_clip(&screen, r);
 			s8_draw_desk(&screen, &theme, r);
-			if (splash)
-				paint_splash();
 			s8_clip(&screen, old);
 		}
 		old = s8_clip(&screen, d);
@@ -529,10 +622,34 @@ void wm_paint(void)
 
 void wm_splash(int on)
 {
+	on = on != 0;
 	if (splash == on)
 		return;
 	splash = on;
+	screen_cursor_hide(on);
+	if (on) {
+		splash_pct = 90;
+		snprintf(splash_msg, sizeof(splash_msg),
+			 "Starting Finder\xE2\x80\xA6");
+	}
 	wm_damage_all();
+}
+
+void wm_splash_progress(int pct, const char *msg)
+{
+	int bx, by;
+
+	if (!splash)
+		return;
+	splash_pct = pct;
+	if (msg)
+		snprintf(splash_msg, sizeof(splash_msg), "%s", msg);
+	bx = (screen.w - SPLASH_BOX_W) / 2;
+	by = (screen.h - SPLASH_BOX_H) / 2;
+	wm_damage(s8_rect(bx + SPLASH_INSET,
+			  by + SPLASH_INSET + SPLASH_BAR_Y - 1,
+			  SPLASH_INNER_W,
+			  SPLASH_MSG_Y + SPLASH_MSG_H - SPLASH_BAR_Y + 2));
 }
 
 /* Paints what is damaged and puts it on the screen; and when that is a

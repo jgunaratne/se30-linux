@@ -25,6 +25,8 @@ system8_qemu_test.py. Exit status is 0 only if every check passed.
 
 import os
 import pathlib
+import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -608,6 +610,638 @@ def program_checks(s8: system8.HostSystem8, checks: emulators.Checks) -> None:
                 s8.app("Finder")["front"] == "1")
 
 
+def paint_checks(s8: system8.HostSystem8, checks: emulators.Checks) -> None:
+  """Paint: its tools at work on a picture, and the picture in its file.
+
+  A picture is made here, opened from the Finder by its icon, and worked on
+  with Paint's tools through the mouse. Each time it is saved the file is
+  read back and compared, pixel for pixel, with what those tools should
+  have left: this side works that out for itself.
+
+  Args:
+    s8: The system, with the Finder in front and the disk's window open.
+    checks: Where the results go.
+  """
+  root = s8.root
+  docs = root / "Documents"
+  want = system8.Painting()
+  want.fill(16, 16, 40, 30)                 # a block
+  for i in range(60):                       # and a line slanting away
+    want.put(100 + i, 20 + i // 2)
+  (docs / "Sketch").write_bytes(want.to_bytes())
+
+  def saved() -> system8.Painting:
+    s8.key("cmd+s")
+    return system8.Painting.from_bytes((docs / "Sketch").read_bytes())
+
+  def wrong(got: system8.Painting) -> str:
+    """How what was saved differs from what is wanted, in a few words."""
+    pixels = want.differences(got)
+    if not pixels:
+      return ""
+    return f"{len(pixels)} pixels wrong, the first at {pixels[0]}"
+
+  s8.click(*s8.desktop_icon(0), times=2)
+  disk = s8.window("Macintosh HD")
+  s8.click(*s8.icon_in(disk, system8.shown_names(root), "Documents"),
+           times=2)
+  s8.click(*s8.icon_in(s8.window("Documents"), system8.shown_names(docs),
+                       "Sketch"), times=2)
+  opened = wait_for(lambda: s8.app("Paint") and s8.window("Sketch"))
+  s8.sync()
+  if not opened:
+    checks.record("a picture's icon in the Finder opens it in Paint", False,
+                  "no window called Sketch")
+    return
+  paint = system8.PaintWindow(s8, "Sketch")
+
+  # What shows of it is the picture: black for black, white for white.
+  s8.ctl("move 2 2")
+  size = (200, 80)
+  seen = s8.pixels(paint.at(0, 0), size)
+  drawn = b"".join(b"\0\0\0" if want.get(x, y) else b"\xff\xff\xff"
+                   for y in range(size[1]) for x in range(size[0]))
+  checks.record("a picture's icon in the Finder opens it in Paint, which "
+                "shows it",
+                s8.app("Paint")["front"] == "1" and seen == drawn and
+                s8.menu_titles()[1:6] == ["File", "Edit", "Goodies", "Font",
+                                          "Style"])
+
+  # A rectangle, and a pattern poured into it.
+  paint.tool("rect")
+  s8.drag(*paint.at(300, 100), *paint.at(379, 159))
+  want.frame(300, 100, 80, 60)
+  problems = [wrong(saved())]
+  framed = want.copy()
+  paint.pattern(5)
+  paint.tool("bucket")
+  s8.click(*paint.at(340, 130))
+  got = saved()
+  for y in range(101, 159):
+    for x in range(301, 379):
+      want.put(x, y, got.pattern_bit(5, x, y))
+  problems.append(wrong(got))
+  gray = sum(got.pattern_bit(5, x, y) for x in range(8) for y in range(8))
+  checks.record("Paint's rectangle and its bucket leave in the file what "
+                "they should", not any(problems) and gray == 32,
+                "; ".join(p for p in problems if p))
+
+  s8.key("cmd+z")
+  undone = saved() == framed
+  s8.key("cmd+z")
+  checks.record("Undo takes the last thing back, and Undo again does it "
+                "again", undone and saved() == want)
+
+  # The block, selected with room round it, moved and put down: the room
+  # goes with it.
+  paint.tool("marquee")
+  s8.drag(*paint.at(10, 10), *paint.at(69, 59))
+  s8.drag(*paint.at(30, 30), *paint.at(230, 180))
+  s8.click(*paint.at(450, 300))
+  want.fill(16, 16, 40, 30, 0)
+  want.fill(216, 166, 40, 30)
+  problem = wrong(saved())
+  checks.record("a part of the picture is selected, moved and put down",
+                not problem, problem)
+
+  # The same block, with a loop drawn round it: only the block goes, and
+  # what it is put down beside, nearer than the loop was to it, stays.
+  paint.tool("lasso")
+  loop = [(206, 156), (266, 156), (266, 206), (206, 206), (206, 160)]
+  s8.ctl("move %d %d" % paint.at(*loop[0]))
+  s8.ctl("fresh")
+  s8.ctl("down")
+  for point in loop[1:]:
+    s8.sync()
+    s8.ctl("move %d %d" % paint.at(*point))
+  s8.ctl("up")
+  s8.sync()
+  s8.drag(*paint.at(236, 180), *paint.at(404, 124))
+  s8.click(*paint.at(450, 300))
+  want.fill(216, 166, 40, 30, 0)
+  want.fill(384, 110, 40, 30)
+  problem = wrong(saved())
+  checks.record("the lasso takes what its loop goes round, and nothing "
+                "else", not problem, problem)
+
+  # Text, typed where the mouse was clicked: ink there and nowhere else.
+  paint.tool("text")
+  s8.click(*paint.at(40, 300))
+  s8.type("Hi")
+  paint.tool("pencil")
+  got = saved()
+  ink = want.differences(got)
+  checks.record("the text tool sets what is typed on the picture",
+                len(ink) > 8 and all(got.get(x, y) and 38 <= x < 70 and
+                                     286 <= y < 306 for x, y in ink),
+                f"{len(ink)} pixels of it")
+  want = got.copy()
+
+  # FatBits: with something selected it is that which is magnified, so
+  # where a click of the pencil lands can be worked out. One pixel changes.
+  paint.tool("marquee")
+  s8.drag(*paint.at(80, 40), *paint.at(119, 79))
+  s8.choose("Goodies", "FatBits")
+  paint.tool("pencil")
+  across, down = paint.canvas()
+  fat = system8.PAINT_FAT
+  pixel = (100 - across // fat // 2 + 204 // fat,
+           60 - down // fat // 2 + 100 // fat)
+  s8.click(*paint.at(204, 100))
+  s8.choose("Goodies", "FatBits")
+  want.put(*pixel, 0 if want.get(*pixel) else 1)
+  problem = wrong(saved())
+  checks.record("in FatBits a click of the pencil changes the one pixel "
+                "under it", not problem, problem or f"the pixel at {pixel}")
+
+  s8.choose("File", "Save As")
+  asking = next((w for w in s8.windows() if w["kind"] == "alert"), None)
+  s8.type("Doodle")
+  s8.key("return")
+  doodle = docs / "Doodle"
+  checks.record("Save As puts the picture in a file of another name",
+                asking is not None and doodle.exists() and
+                system8.Painting.from_bytes(doodle.read_bytes()) == want and
+                s8.window("Doodle") is not None)
+
+  # The rest of the tools and the Edit menu's changes to a selection, on a
+  # blank page so each has a patch of its own.
+  s8.key("cmd+n")
+  paint.pattern(1)
+  paint.line_width(2)                         # 4 pixels
+  paint.tool("line")
+  s8.drag(*paint.at(20, 20), *paint.at(70, 20))
+  paint.line_width(0)                         # back to 1
+  paint.pattern(5)
+  for name, x0 in (("oval", 100), ("oval_fill", 160), ("rrect", 220),
+                   ("rrect_fill", 280), ("rect_fill", 340)):
+    paint.tool(name)
+    s8.drag(*paint.at(x0, 12), *paint.at(x0 + 48, 52))
+  s8.choose("Goodies", "Wide Brush")
+  paint.tool("brush")
+  s8.drag(*paint.at(20, 80), *paint.at(70, 110))
+  paint.tool("spray")
+  s8.drag(*paint.at(100, 80), *paint.at(150, 110))
+  paint.tool("free")
+  s8.drag(*paint.at(170, 80), *paint.at(220, 110))
+  paint.tool("free_fill")
+  s8.drag(*paint.at(240, 80), *paint.at(290, 110))
+  for name, x0 in (("poly", 320), ("poly_fill", 390)):
+    paint.tool(name)
+    s8.ctl("fresh")
+    s8.click(*paint.at(x0, 80))
+    s8.ctl("fresh")
+    s8.click(*paint.at(x0 + 48, 80))
+    s8.ctl("fresh")
+    s8.click(*paint.at(x0 + 24, 120), times=2)
+  # The eraser clears a stripe through the filled rectangle.
+  paint.tool("eraser")
+  s8.drag(*paint.at(356, 20), *paint.at(356, 44))
+  # A selection copied, pasted, turned over, flipped, turned and filled.
+  paint.tool("marquee")
+  s8.drag(*paint.at(18, 18), *paint.at(75, 25))
+  s8.key("cmd+c")
+  s8.key("cmd+v")
+  s8.choose("Edit", "Invert")
+  s8.choose("Edit", "Flip Horizontal")
+  s8.choose("Edit", "Flip Vertical")
+  s8.choose("Edit", "Rotate")
+  s8.choose("Edit", "Fill")
+  s8.choose("Edit", "Clear")
+  # The hand moves the page and puts it back.
+  paint.tool("hand")
+  s8.drag(*paint.at(200, 200), *paint.at(150, 160))
+  s8.drag(*paint.at(150, 160), *paint.at(200, 200))
+  s8.key("cmd+s")
+  s8.type("Tools")
+  s8.key("return")
+  tools_pic = system8.Painting.from_bytes((docs / "Tools").read_bytes())
+
+  def ink_in(x0: int, y0: int, w: int, h: int) -> int:
+    return sum(tools_pic.get(x, y)
+               for y in range(y0, y0 + h) for x in range(x0, x0 + w))
+
+  checks.record("the other tools and Edit commands paint and clear as "
+                "asked",
+                ink_in(20, 20, 54, 4) == 54 * 4 and
+                all(ink_in(x0, 12, 50, 42) > 40
+                    for x0 in (100, 160, 220, 280, 340)) and
+                ink_in(352, 24, 8, 16) == 0 and
+                all(ink_in(x0, 74, 60, 50) > 15
+                    for x0 in (14, 94, 166, 236, 316, 386)))
+
+  # Interoperability with Netpbm, if this machine has macptopbm/pbmtomacp.
+  if shutil.which("macptopbm") and shutil.which("pbmtomacp"):
+    pbm = subprocess.run(["macptopbm"], input=doodle.read_bytes(),
+                         capture_output=True, check=False)
+    head = re.match(rb"P4\s+576\s+720\s", pbm.stdout)
+    netpbm_in = system8.Painting()
+    netpbm_in.fill(24, 24, 64, 40)
+    macp = subprocess.run(
+        ["pbmtomacp"],
+        input=b"P4\n576 720\n" + b"".join(netpbm_in.rows),
+        capture_output=True, check=False)
+    other = docs / "From Netpbm"
+    other.write_bytes(macp.stdout)
+    s8.key("cmd+o")
+    s8.write("From Netpbm")
+    s8.key("return")
+    s8.ctl("move 2 2")
+    seen = s8.pixels(paint.at(0, 0), (120, 80))
+    drawn = b"".join(b"\0\0\0" if netpbm_in.get(x, y) else b"\xff\xff\xff"
+                     for y in range(80) for x in range(120))
+    checks.record("Paint's files are read by Netpbm's macptopbm, and "
+                  "pbmtomacp's files open in Paint",
+                  pbm.returncode == 0 and head is not None and
+                  pbm.stdout[head.end():] == b"".join(want.rows) and
+                  macp.returncode == 0 and s8.window("From Netpbm") is not None
+                  and seen == drawn)
+
+  nothing_left_behind(s8, checks, "with Paint's window on it")
+  s8.key("cmd+q")
+  wait_for(lambda: s8.app("Paint") is None)
+  s8.sync()
+  s8.key("cmd+w")                   # the Finder's window onto Documents
+
+
+# A document as another word processor might have written it: looks given
+# by groups, a character by its number in Windows' Latin, and the last
+# paragraph indented half an inch on the left and an inch on the right.
+WRITE_SAMPLE = (
+    "{\\rtf1\\ansi\\deff0\r\n"
+    "{\\fonttbl{\\f0\\fswiss Small;}{\\f1\\fswiss System;}"
+    "{\\f2\\fmodern Fixed Width;}}\r\n"
+    "{\\info{\\title Not part of the text}}\r\n"
+    "\\pard\\qc\\f1\\fs48 Title\\par\r\n"
+    "\\pard\\ql\\f0\\fs18 Plain, {\\b bold} and {\\i\\ul both} "
+    "caf\\'e9\\par\r\n"
+    "\\pard\\qr Right\\par\r\n"
+    "\\pard\\qj\\li720\\ri1440 Words enough to be spread from one margin to "
+    "the other, and then some more of them so that there is a second line "
+    "as well.\\par\r\n}")
+WRITE_SAMPLE_TEXT = (
+    "Title\nPlain, bold and both caf\u00e9\nRight\nWords enough to be spread "
+    "from one margin to the other, and then some more of them so that there "
+    "is a second line as well.")
+
+
+def look_of(font: str, size: float, *styles: str) -> set:
+  return {system8.Look(font, size, frozenset(styles))}
+
+
+def write_redraw_checks(s8: system8.HostSystem8, checks: emulators.Checks,
+                        title: str) -> None:
+  """Write draws again only the lines that a change touches.
+
+  As for SimpleText (redraw_checks), and for the same reason; but here a
+  line may be taller or shorter than its neighbors, and a change of looks
+  can move everything below it. After each kind of change the window is
+  looked at, made to draw all of itself again by a change of appearance
+  there and back, and looked at again. (That the lines are where setting
+  the whole document out afresh would put them, Write checks for itself
+  while this test runs: see S8_SELF_CHECK in system8.py.)
+
+  Args:
+    s8: The system, with Write in front and an empty document in it.
+    checks: Where the result goes.
+    title: The title of Write's window.
+  """
+  window = s8.window(title)
+  write = system8.WriteWindow(s8, title)
+  at = system8.pair(window["at"])
+  size = system8.pair(window["size"], "x")
+  screen_h = int(s8.screen().split(",")[0].split("x")[1])
+  looked, wrong = [], []
+
+  def look(after: str) -> None:
+    looked.append(after)
+    s8.ctl(f"move 2 {screen_h - 2}")
+    in_parts = s8.pixels(at, size)
+    # Soon enough after that for the caret, which a change of appearance
+    # makes show, to be showing still.
+    s8.ctl("look 1 0 0")
+    s8.ctl("look 0 0 0")
+    whole = s8.pixels(at, size)
+    if in_parts != whole or len(set(whole)) < 3:
+      if not wrong:
+        save_picture(LOGS / "system8-host-in-parts.png", size, in_parts)
+        save_picture(LOGS / "system8-host-whole.png", size, whole)
+      wrong.append(after)
+
+  s8.write("A paragraph long enough to be broken into several lines, so "
+           "that words have somewhere to go when others are put in before "
+           "them, or taken out: up to the line above, down to the one "
+           "below, and back again.\nAnd one more after it, broken as well, "
+           "so that there are lines below whatever is changed above: they "
+           "have to move down for it, and up again, and be none the worse.")
+  look("typing at the end")
+  s8.ctl("fresh")
+  s8.click(*write.at(150, 5))
+  look("a click that puts the caret somewhere else")
+  for _ in range(12):
+    s8.key("left")
+  look("moving the caret")
+  s8.write("put in here, ")
+  look("typing in the middle")
+  for _ in range(5):
+    s8.key("delete")
+  look("taking characters out")
+  for _ in range(6):
+    s8.key("shift+right")
+  look("selecting")
+  s8.choose("Style", "Bold")
+  look("making a few words bold")
+  s8.choose("Style", "Double Size")
+  look("making them twice the size, which makes their line taller")
+  s8.key("cmd+z")
+  look("taking that back")
+  s8.key("cmd+z")
+  s8.key("right")
+  s8.key("return")
+  s8.write("A line of its own")
+  look("starting a paragraph")
+  s8.choose("Format", "Center")
+  look("centering it")
+  write.button("double")
+  look("spacing its lines twice as far apart")
+  write.drag_marker("left", 0, 72)
+  look("indenting it")
+  s8.key("up")
+  s8.key("up")
+  s8.key("end")
+  for _ in range(3):
+    s8.key("del")
+  look("joining two lines")
+  s8.key("shift+up")
+  s8.key("shift+left")
+  look("selecting across lines")
+  s8.write("Z")
+  look("typing over what is selected")
+  s8.click(*write.at(200, 30), times=2)
+  look("selecting a word with two clicks")
+  s8.key("cmd+x")
+  look("cutting it")
+  s8.key("down")
+  s8.key("cmd+v")
+  s8.key("cmd+v")
+  look("pasting it twice")
+  s8.choose("Format", "Justify")
+  look("setting a paragraph to both margins")
+  s8.key("cmd+a")
+  s8.choose("Font", "Fixed Width")
+  look("another font for everything")
+  s8.write("x")
+  look("typing over everything")
+  s8.key("return")
+  look("a line end as the last thing there is")
+  s8.write("y")
+  s8.key("delete")
+  s8.key("delete")
+  look("taking the last line away again")
+  checks.record("Write sets out and draws only what a change touches, and "
+                "the window is left as drawing all of it would leave it",
+                not wrong,
+                f"after {len(looked)} kinds of change" if not wrong else
+                "not after " + ", ".join(wrong) + ": compare "
+                "system8-host-in-parts.png and system8-host-whole.png")
+
+
+def write_checks(s8: system8.HostSystem8, checks: emulators.Checks) -> None:
+  """Write: a document's looks on the screen and in its file.
+
+  A document is made here, opened from the Finder by its icon, and looked
+  at; then one is typed, given its looks through the menus and the ruler,
+  and saved. Each time the file is read back by this side's own rules
+  (system8.RichText) and compared with what should be in it.
+
+  Args:
+    s8: The system, with the Finder in front and the disk's window open.
+    checks: Where the results go.
+  """
+  root = s8.root
+  docs = root / "Documents"
+  column = system8.WRITE_COLUMN
+  (docs / "Letter").write_bytes(WRITE_SAMPLE.encode("ascii"))
+
+  def answer(text: str) -> bool:
+    """Types an answer into a box that is asking, if one is: says whether."""
+    asking = any(w["kind"] == "alert" for w in s8.windows())
+    s8.write(text)
+    s8.key("return")
+    return asking
+
+  def saved(name: str) -> system8.RichText:
+    s8.key("cmd+s")
+    return system8.RichText((docs / name).read_bytes())
+
+  s8.click(*s8.desktop_icon(0), times=2)
+  disk = s8.window("Macintosh HD")
+  s8.click(*s8.icon_in(disk, system8.shown_names(root), "Documents"),
+           times=2)
+  s8.click(*s8.icon_in(s8.window("Documents"), system8.shown_names(docs),
+                       "Letter"), times=2)
+  opened = wait_for(lambda: s8.app("Write") and s8.window("Letter"))
+  s8.sync()
+  if not opened:
+    checks.record("a document's icon in the Finder opens it in Write", False,
+                  "no window called Letter")
+    return
+  write = system8.WriteWindow(s8, "Letter")
+
+  # The caret to the end, where it is ink on the last line only.
+  s8.click(*write.below())
+  lines = write.lines()
+  title, plain, right, spread = (lines + [(0, 0, 0, 0)] * 4)[:4]
+  last = lines[-1] if lines else (0, 0, 0, 0)
+  detail = "; ".join(f"rows {t}-{b}, columns {l}-{r}" for t, b, l, r in lines)
+  checks.record("a document's icon in the Finder opens it in Write, which "
+                "takes the menu bar",
+                s8.app("Write")["front"] == "1" and
+                s8.menu_titles()[1:7] == ["File", "Edit", "Search", "Format",
+                                          "Font", "Style"])
+  checks.record("its lines are set as the file says: centered, to the "
+                "right, and spread to both margins between its indents",
+                len(lines) == 5 and
+                # Twice the size of the line after it, and in the middle.
+                title[1] - title[0] > 1.5 * (plain[1] - plain[0]) and
+                abs(title[2] - (column - 1 - title[3])) <= 2 and
+                plain[2] <= 1 and plain[3] < column // 2 and
+                right[2] > column // 2 and column - 3 <= right[3] < column and
+                36 <= spread[2] <= 37 and
+                column - 72 - 3 <= spread[3] < column - 72 and
+                36 <= last[2] <= 37 and last[3] < column - 72 - 8, detail)
+
+  # Saved by Write, it says what it said: now in Write's own words.
+  kept = saved("Letter")
+  checks.record("and saved again, the file has the same text with the same "
+                "looks",
+                kept.text == WRITE_SAMPLE_TEXT and
+                kept.looks_of("Title") == look_of("System", 24) and
+                kept.looks_of("Plain, ") == look_of("Small", 9) and
+                kept.looks_of("bold") == look_of("Small", 9, "bold") and
+                kept.looks_of("both") == look_of("Small", 9, "italic",
+                                                 "underline") and
+                [p["align"] for p in kept.paragraphs] ==
+                ["center", "left", "right", "both"] and
+                kept.paragraphs[3] == {"align": "both", "left": 36,
+                                       "first": 0, "right": 72,
+                                       "spacing": 1},
+                f"{kept.text[:40]!r}... {kept.paragraphs}")
+
+  # A new document, typed with looks chosen before the words and after.
+  s8.key("cmd+n")
+  s8.choose("Style", "Bold")
+  s8.write("Bold")
+  s8.choose("Style", "Bold")
+  s8.write(" plain\nSecond paragraph")
+  s8.key("cmd+s")
+  asked = answer("Draft")
+  for _ in range(9):
+    s8.key("shift+left")
+  s8.choose("Font", "System")
+  s8.choose("Style", "Double Size")
+  draft = saved("Draft") if (docs / "Draft").exists() else None
+  checks.record("typing takes the looks chosen for it, and the Font and "
+                "Style menus change those of what is selected",
+                asked and draft is not None and
+                draft.text == "Bold plain\nSecond paragraph" and
+                draft.looks_of("Bold") == look_of("Small", 9, "bold") and
+                draft.looks_of(" plain\nSecond ") == look_of("Small", 9) and
+                draft.looks_of("paragraph") == look_of("System", 24),
+                repr(draft.text) if draft else "no file called Draft")
+  if draft is None:
+    return
+  write = system8.WriteWindow(s8, "Draft")
+
+  # Two clicks take a word, three a paragraph; what is typed over a word
+  # looks as the word did.
+  lines = write.lines()
+  first, second = (lines + [(0, 0, 0, 0)] * 2)[:2]
+  s8.ctl("fresh")
+  s8.click(*write.at(first[2] + 8, (first[0] + first[1]) // 2), times=2)
+  s8.write("Bald")
+  s8.ctl("fresh")
+  s8.click(*write.at(second[2] + 30, (second[0] + second[1]) // 2), times=3)
+  s8.choose("Format", "Center")
+  draft = saved("Draft")
+  checks.record("two clicks select a word and three a paragraph",
+                draft.text == "Bald plain\nSecond paragraph" and
+                draft.looks_of("Bald") == look_of("Small", 9, "bold") and
+                [p["align"] for p in draft.paragraphs] == ["left", "center"],
+                f"{draft.text!r} {draft.paragraphs}")
+
+  # The ruler: its buttons, and its three markers dragged along the scale.
+  write.button("double")
+  write.button("right")
+  write.drag_marker("left", 0, 72)
+  write.drag_marker("first", 72, 108)
+  write.drag_marker("right", column, column - 72)
+  draft = saved("Draft")
+  ruled = draft.paragraphs[1]
+  inked = write.lines()[-1]
+  s8.key("cmd+z")
+  undone = saved("Draft").paragraphs[1]
+  s8.key("cmd+z")
+  redone = saved("Draft").paragraphs[1]
+  checks.record("the ruler's buttons and markers set the paragraphs "
+                "selected, and where their lines are drawn",
+                ruled == {"align": "right", "left": 72, "first": 36,
+                          "right": 72, "spacing": 2} and
+                draft.paragraphs[0]["left"] == 0 and
+                column - 72 - 3 <= inked[3] < column - 72 and inked[2] > 108,
+                f"{ruled}; ink in columns {inked[2]}-{inked[3]}")
+  checks.record("Undo takes the last change back, and Undo again makes it "
+                "again", undone == dict(ruled, right=0) and redone == ruled,
+                f"{undone}")
+
+  # What is copied keeps its looks where it is pasted.
+  lines = write.lines()
+  s8.ctl("fresh")
+  s8.click(*write.at(lines[0][2] + 8, (lines[0][0] + lines[0][1]) // 2),
+           times=2)
+  s8.key("cmd+c")
+  s8.ctl("fresh")
+  s8.click(*write.below())
+  s8.key("cmd+v")
+  draft = saved("Draft")
+  checks.record("what is copied keeps its looks where it is pasted",
+                draft.text == "Bald plain\nSecond paragraphBald" and
+                set(draft.looks[-4:]) == look_of("Small", 9, "bold") and
+                draft.looks_of("paragraph") == look_of("System", 24),
+                repr(draft.text))
+
+  # Search: every "Bald" to "Bold"; then one word found and typed over.
+  s8.choose("Search", "Change All")
+  asked = answer("Bald")
+  answer("Bold")
+  told = any(w["kind"] == "alert" for w in s8.windows())
+  s8.key("return")
+  s8.choose("Search", "Find")
+  answer("PLAIN")
+  s8.write("simple")
+  draft = saved("Draft")
+  checks.record("Change All changes every one, and Find selects the next, "
+                "capitals or not",
+                asked and told and
+                draft.text == "Bold simple\nSecond paragraphBold" and
+                draft.looks_of("Bold") == look_of("Small", 9, "bold"),
+                repr(draft.text))
+
+  s8.choose("File", "Save As Text")
+  answer("Words")
+  words = docs / "Words"
+  checks.record("Save As Text writes the words alone",
+                words.exists() and
+                words.read_text() == "Bold simple\nSecond paragraphBold" and
+                s8.window("Draft") is not None)
+
+  # A text file is opened as a new document of its name, and is not
+  # written over without asking: Save wants a name, and a file of that
+  # name is replaced only on being told to.
+  note = docs / "Plain Note"
+  note.write_bytes(b"Only text.\r\nTwo lines of it.")
+  s8.key("cmd+o")
+  answer("Plain Note")           # after the folder, which is filled in
+  window = s8.window("Plain Note")
+  s8.key("cmd+s")
+  asked = any(w["kind"] == "alert" for w in s8.windows())
+  s8.key("return")               # the name it has: there is such a file
+  warned = any(w["kind"] == "alert" for w in s8.windows())
+  s8.key("esc")
+  untouched = note.read_bytes() == b"Only text.\r\nTwo lines of it."
+  s8.key("cmd+s")
+  answer("Rich Note")
+  rich = docs / "Rich Note"
+  checks.record("a text file opens as a new document, and saving that "
+                "does not write over the file unasked",
+                window is not None and asked and warned and untouched and
+                rich.exists() and
+                system8.RichText(rich.read_bytes()).text ==
+                "Only text.\nTwo lines of it." and
+                s8.window("Rich Note") is not None)
+
+  # Changes not yet saved: quitting asks, and can be thought better of.
+  s8.write("More. ")
+  s8.key("cmd+q")
+  asked = any(w["kind"] == "alert" for w in s8.windows())
+  s8.key("esc")
+  checks.record("quitting with changes not saved asks first, and Cancel "
+                "leaves it running",
+                asked and s8.app("Write") is not None and
+                s8.window("Rich Note") is not None)
+  s8.key("cmd+s")
+
+  s8.key("cmd+n")
+  write_redraw_checks(s8, checks, "untitled")
+  s8.key("cmd+s")
+  answer("Scratch")
+  s8.key("cmd+q")
+  checks.record("Command-Q quits Write once everything is saved",
+                bool(wait_for(lambda: s8.app("Write") is None)))
+  s8.sync()
+  s8.key("cmd+w")                   # the Finder's window onto Documents
+
+
 def survival_checks(s8: system8.HostSystem8,
                     checks: emulators.Checks) -> None:
   """What happens when things end."""
@@ -658,6 +1292,8 @@ def main() -> int:
     try:
       finder_checks(s8, checks)
       program_checks(s8, checks)
+      paint_checks(s8, checks)
+      write_checks(s8, checks)
       s8.shot(LOGS / "system8-host-color.png")
       survival_checks(s8, checks)
     except TROUBLE as e:
@@ -700,6 +1336,27 @@ def main() -> int:
       nothing_left_behind(s8, checks, "on it, with a size box and an icon "
                           "dragged about")
       s8.shot(LOGS / "system8-host-mono.png")
+      # Paint and Write on an SE/30's screen: both fit, and stay black and
+      # white.
+      s8.click(*s8.icon_in(disk, system8.shown_names(s8.root),
+                           "Applications"), times=2)
+      apps = s8.window("Applications")
+      for app in ("Paint", "Write"):
+        s8.click(*s8.icon_in(apps,
+                             system8.shown_names(s8.root / "Applications"),
+                             app), times=2)
+        win = wait_for(lambda: s8.app(app) and s8.window("untitled"))
+        s8.sync()
+        ax, ay = system8.pair(win["at"]) if win else (999, 999)
+        aw, ah = system8.pair(win["size"], "x") if win else (999, 999)
+        colors = s8.census()
+        checks.record(f"{app} fits an SE/30's screen in black and white",
+                      win is not None and ax >= 0 and ax + aw <= 512 and
+                      ay + ah <= 342 and colors["colors"] == 2,
+                      f"{aw}x{ah} at {ax},{ay}")
+        s8.key("cmd+q")
+        wait_for(lambda: s8.app(app) is None)
+        s8.sync()
     except TROUBLE as e:
       checks.record("test ran to completion", False, str(e).splitlines()[0])
     found = s8.complaints()

@@ -204,6 +204,164 @@ int s8_text(S8Surface *s, int x, int y, const S8Font *font, const char *text,
 	return s8_text_n(s, x, y, font, text, strlen(text), color, style);
 }
 
+/* ---- type for documents: bigger, and in styles that take more than a
+ * smear ---- */
+
+#define MASK_ROWS	40	/* the tallest font, and room around it */
+
+/* What its style adds to the width of a glyph, before any scaling. */
+static int style_extra(int style)
+{
+	int extra = (style & S8_BOLD) ? 1 : 0;
+
+	if (style & S8_SHADOW)
+		extra += 3;
+	else if (style & S8_OUTLINE)
+		extra += 2;
+	return extra;
+}
+
+int s8_char_advance(const S8Font *font, unsigned code, int style, int scale)
+{
+	const S8Glyph *g = glyph_for(font, code);
+
+	return (g ? g->advance + style_extra(style) : font->space) * scale;
+}
+
+int s8_text_scaled_width(const S8Font *font, const char *text, int bytes,
+			 int style, int scale)
+{
+	const char *end = text + bytes;
+	int extra = style_extra(style);
+	int width = 0;
+
+	while (text < end && *text) {
+		const S8Glyph *g = quick(font, (unsigned char)*text);
+
+		if (g)
+			text++;
+		else
+			g = glyph_for(font, s8_utf8_next(&text));
+		width += g ? g->advance + extra : font->space;
+	}
+	return width * scale;
+}
+
+/*
+ * One glyph, the general way. It is first made as a picture of its own, a
+ * row of bits for each row of the glyph with the leftmost column in the top
+ * bit; an outline is every place next to its ink that is not ink, and a
+ * shadow is the outline with two more of itself, each a step further down
+ * and to the right. Then every bit becomes a square.
+ */
+static void draw_scaled_glyph(S8Surface *s, int x, int y, const S8Font *font,
+			      const S8Glyph *g, int color, int style,
+			      int scale)
+{
+	uint32_t ink[MASK_ROWS], edge[MASK_ROWS];
+	const uint16_t *rows = font->rows + g->offset;
+	int height = font->ascent + font->descent;
+	int outlined = style & (S8_OUTLINE | S8_SHADOW);
+	int margin = outlined ? 1 : 0;
+	int count = height + (style & S8_SHADOW ? 4 : outlined ? 2 : 0);
+	int top = y - font->ascent * scale + 1 - margin * scale;
+	int r, k;
+
+	if (count > MASK_ROWS)
+		return;
+	memset(ink, 0, sizeof(ink));
+	for (r = 0; r < height; r++) {
+		uint32_t bits = (uint32_t)rows[r] << 16;
+
+		if (style & S8_BOLD)
+			bits |= bits >> 1;
+		ink[r + margin] = bits >> margin;
+	}
+	if (outlined) {
+		for (r = 0; r < count; r++) {
+			uint32_t near = ink[r] | (r ? ink[r - 1] : 0) |
+					(r + 1 < count ? ink[r + 1] : 0);
+
+			edge[r] = near | near << 1 | near >> 1;
+		}
+		/* From the bottom up, so that what is added to a row is
+		 * made of rows that have had nothing added yet. */
+		for (r = count - 1; (style & S8_SHADOW) && r > 0; r--)
+			edge[r] |= edge[r - 1] >> 1 |
+				   (r > 1 ? edge[r - 2] >> 2 : 0);
+		for (r = 0; r < count; r++)
+			ink[r] = edge[r] & ~ink[r];
+	}
+	for (r = 0; r < count; r++) {
+		for (k = 0; ink[r] && k < scale; k++) {
+			uint32_t bits = ink[r];
+			int py = top + r * scale + k;
+			int lean = (style & S8_ITALIC) ?
+				   (count * scale - 1 - r * scale - k) / 3 : 0;
+			int column = 0;
+
+			while (bits) {
+				int run = 0;
+
+				while (!(bits & 0x80000000u)) {
+					bits <<= 1;
+					column++;
+				}
+				while (bits & 0x80000000u) {
+					bits <<= 1;
+					run++;
+				}
+				/* Upright, the rows of a square are all
+				 * alike: one piece does for them. */
+				s8_fill(s, s8_rect(x + lean + column * scale,
+						   py, run * scale,
+						   (style & S8_ITALIC) ? 1 :
+						   scale), color);
+				column += run;
+			}
+			if (!(style & S8_ITALIC))
+				break;
+		}
+	}
+}
+
+int s8_text_scaled(S8Surface *s, int x, int y, const S8Font *font,
+		   const char *text, int bytes, int color, int style,
+		   int scale)
+{
+	const char *end = text + bytes;
+	int extra = style_extra(style);
+	int height, shows, start = x;
+
+	if (scale < 1)
+		scale = 1;
+	if (scale == 1 && !(style & (S8_OUTLINE | S8_SHADOW)))
+		return s8_text_n(s, x, y, font, text, bytes, color, style);
+	height = (font->ascent + font->descent + 4) * scale;
+	shows = y - height < s->clip.y + s->clip.h && y + height >= s->clip.y;
+	while (text < end && *text) {
+		const S8Glyph *g = quick(font, (unsigned char)*text);
+
+		if (g)
+			text++;
+		else
+			g = glyph_for(font, s8_utf8_next(&text));
+		if (!g) {
+			x += font->space * scale;
+			continue;
+		}
+		if (shows && x < s->clip.x + s->clip.w &&
+		    x + 32 * scale > s->clip.x)
+			draw_scaled_glyph(s, x, y, font, g, color, style,
+					  scale);
+		x += (g->advance + extra) * scale;
+	}
+	if (style & S8_UNDERLINE)
+		s8_fill(s, s8_rect(start, y + 2 * scale, x - start, scale),
+			color);
+	return x;
+}
+
 void s8_text_fit(S8Surface *s, int x, int y, int width, const S8Font *font,
 		 const char *text, int color, int style)
 {

@@ -11,10 +11,12 @@ export HOME=/root
 system="/System Folder/System"
 
 if [ ! -x "$system" ]; then
-    echo
-    echo "  System 8 was not started: no disk with a System Folder was found."
-    echo "  This is the plain system, running from memory."
-    exec /bin/sh -l
+    {
+        echo
+        echo "  System 8 was not started: no disk with a System Folder was found."
+        echo "  This is the plain system, running from memory."
+    } > /dev/tty1
+    exec /sbin/getty -n -l /sbin/rootshell -L tty1 0 linux
 fi
 
 # What the server has to say goes to a file: there is no text on its screen.

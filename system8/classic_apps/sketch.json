@@ -1,0 +1,72 @@
+{
+  "name": "Classic Sketch",
+  "creator": "SKCH",
+  "version": "1.0 (68k)",
+  "source": "sketch.c",
+  "windows": [
+    {
+      "id": 128,
+      "title": "Classic Sketch",
+      "bounds": [48, 44, 268, 364],
+      "proc": 0,
+      "visible": true,
+      "go_away": true
+    }
+  ],
+  "mbars": [
+    { "id": 128, "menus": [128, 129, 130, 131] }
+  ],
+  "menus": [
+    {
+      "id": 128,
+      "title": "APPLE",
+      "items": [
+        { "text": "About Classic Sketch..." }
+      ]
+    },
+    {
+      "id": 129,
+      "title": "File",
+      "items": [
+        { "text": "Clear Canvas", "key": "K" },
+        { "text": "-" },
+        { "text": "About Classic Sketch" },
+        { "text": "-" },
+        { "text": "Quit", "key": "Q" }
+      ]
+    },
+    {
+      "id": 130,
+      "title": "Tools",
+      "items": [
+        { "text": "Lines", "key": "1" },
+        { "text": "Rectangles", "key": "2" },
+        { "text": "Ovals", "key": "3" },
+        { "text": "Round Rects", "key": "4" }
+      ]
+    },
+    {
+      "id": 131,
+      "title": "Color",
+      "items": [
+        { "text": "Black" },
+        { "text": "Blue" },
+        { "text": "Red" },
+        { "text": "Green" }
+      ]
+    }
+  ],
+  "alerts": [
+    { "id": 128, "ditl": 128, "bounds": [80, 100, 180, 420] }
+  ],
+  "ditls": [
+    {
+      "id": 128,
+      "items": [
+        { "kind": "button", "bounds": [70, 220, 90, 290], "text": "OK" },
+        { "kind": "text", "bounds": [12, 16, 62, 300],
+          "text": "Classic Sketch is a 68000 Mac OS binary running on ^0 (^1 free)." }
+      ]
+    }
+  ]
+}

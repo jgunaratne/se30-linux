@@ -139,10 +139,18 @@ static int run_box(const char *icon_name, const char *message, char *field,
 	if (icon)
 		s8_icon_control(w, MARGIN, MARGIN, icon);
 	if (field) {
+		int len = strlen(field);
+
 		edit = s8_edit(w, s8_rect(text_x, MARGIN + text_h + GAP,
 					  text_w, 22), field, field_size - 1);
 		s8_focus(edit);
-		s8_edit_select(edit, 0, -1);
+		/* What it starts as is selected, to be typed over: unless
+		 * it is a folder, with what is in it still to be named,
+		 * and then that is typed after it. */
+		if (len && field[len - 1] == '/')
+			s8_edit_select(edit, len, len);
+		else
+			s8_edit_select(edit, 0, -1);
 	}
 	x = width - MARGIN - 3;
 	x -= button_width(b1);

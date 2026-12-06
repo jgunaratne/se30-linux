@@ -3,7 +3,7 @@
  * The menu bar and its menus.
  *
  * The bar belongs to the server. At its left end is the system's own menu,
- * under the fish; then come the menus of whichever program is in front,
+ * under the Apple icon; then come the menus of whichever program is in front,
  * which it has described to us; at the right are the clock and the list of
  * programs that are running. We draw the menus, follow the mouse through
  * them, and tell the program which item was chosen.
@@ -26,9 +26,9 @@
 #define CMD	"\xE2\x8C\x98"
 #define DOTS	"\xE2\x80\xA6"
 #define STICKY_MS	400	/* a press shorter than this is a click */
-#define MAX_FISH	24
+#define MAX_APPLE	24
 
-enum { BAR_FISH, BAR_MENU, BAR_CLOCK, BAR_APPS };
+enum { BAR_APPLE, BAR_MENU, BAR_CLOCK, BAR_APPS };
 enum { NOTHING = -1, POPUP = -2 };
 
 typedef struct {
@@ -56,7 +56,7 @@ static struct {
 	int answered;
 } cur = { .open = NOTHING, .hot = -1 };
 
-static char fish_paths[MAX_FISH][S8_PATH_MAX];
+static char apple_paths[MAX_APPLE][S8_PATH_MAX];
 static Client *apps_listed[S8_APPS_MAX];
 
 /* ---- what a program's menus are ---- */
@@ -251,7 +251,7 @@ void menu_layout(void)
 	if (cur.open >= 0)
 		menu_close();
 	nbar = 0;
-	bar[nbar++] = (BarEntry){ BAR_FISH, 0, x, 16 + 14 };
+	bar[nbar++] = (BarEntry){ BAR_APPLE, 0, x, 16 + 14 };
 	x += 16 + 14;
 	if (active_client) {
 		for (i = 0; i < active_client->nmenus && nbar < 28; i++) {
@@ -329,14 +329,18 @@ static void draw_bar(void)
 						 S8_MENUBAR_H - 2),
 				t->menu_sel);
 		switch (e->kind) {
-		case BAR_FISH:
-			icon = &s8_icon_fish_menu;
-			if (hot && t->mono)
-				s8_icon_shape(&screen, e->x + 7, 4, icon,
-					      t->menu_sel_text);
+		case BAR_APPLE: {
+			int ix, iy;
+
+			icon = &s8_icon_apple_menu;
+			ix = e->x + (e->w - icon->w) / 2;
+			iy = (S8_MENUBAR_H - 1 - icon->h) / 2;
+			if (t->mono)
+				s8_icon_shape(&screen, ix, iy, icon, ink);
 			else
-				s8_icon(&screen, e->x + 7, 4, icon);
+				s8_icon(&screen, ix, iy, icon);
 			break;
+		}
 		case BAR_MENU:
 			s8_text(&screen, e->x + 8, baseline, font,
 				active_client->menus[e->index].title, ink, 0);
@@ -549,10 +553,10 @@ static int by_name(const void *a, const void *b)
 
 /* The system's own menu: about the computer, then whatever is in the
  * System Folder's "Apple Menu Items". */
-static void build_fish(void)
+static void build_apple(void)
 {
 	char dir[S8_PATH_MAX];
-	char names[MAX_FISH][S8_NAME_MAX * 2];
+	char names[MAX_APPLE][S8_NAME_MAX * 2];
 	struct dirent *entry;
 	DIR *d;
 	int n = 0, i;
@@ -560,7 +564,7 @@ static void build_fish(void)
 	snprintf(dir, sizeof(dir), "%s/System Folder/Apple Menu Items",
 		 root_prefix());
 	d = opendir(dir);
-	while (d && (entry = readdir(d)) && n < MAX_FISH) {
+	while (d && (entry = readdir(d)) && n < MAX_APPLE) {
 		if (entry->d_name[0] == '.' ||
 		    strlen(entry->d_name) >= sizeof(names[0]))
 			continue;
@@ -576,7 +580,7 @@ static void build_fish(void)
 	if (n)
 		cur.items[cur.nitems++] = make_item(0, "", S8_MI_SEPARATOR);
 	for (i = 0; i < n; i++) {
-		snprintf(fish_paths[i], sizeof(fish_paths[i]), "%s/%s", dir,
+		snprintf(apple_paths[i], sizeof(apple_paths[i]), "%s/%s", dir,
 			 names[i]);
 		cur.items[cur.nitems++] = make_item(100 + i, names[i], 0);
 	}
@@ -609,8 +613,8 @@ static void open_entry(int n)
 	cur.open = n;
 	cur.sticky = sticky;
 	switch (e->kind) {
-	case BAR_FISH:
-		build_fish();
+	case BAR_APPLE:
+		build_apple();
 		break;
 	case BAR_APPS:
 		build_apps();
@@ -653,7 +657,7 @@ static void pick(int n)
 				 active_client->menus[index].id, id };
 
 		client_send(active_client, &m);
-	} else if (kind == BAR_FISH) {
+	} else if (kind == BAR_APPLE) {
 		if (id == 1) {
 			S8AppEvent m = { { S8_S_APP, sizeof(m) }, S8_AE_ABOUT };
 			Client *finder = client_finder();
@@ -662,8 +666,8 @@ static void pick(int n)
 				wm_client_front(finder);
 				client_send(finder, &m);
 			}
-		} else if (id >= 100 && id < 100 + MAX_FISH) {
-			launch(fish_paths[id - 100], "");
+		} else if (id >= 100 && id < 100 + MAX_APPLE) {
+			launch(apple_paths[id - 100], "");
 		}
 	} else if (kind == BAR_APPS) {
 		Client *c;
@@ -873,7 +877,7 @@ int menu_list(char *out, int room)
 
 	for (i = 0; i < nbar && used < room - 120; i++) {
 		const BarEntry *e = &bar[i];
-		const char *name = e->kind == BAR_FISH ? "(system)" :
+		const char *name = e->kind == BAR_APPLE ? "(system)" :
 				   e->kind == BAR_CLOCK ? "(clock)" :
 				   e->kind == BAR_APPS ? "(programs)" :
 				   active_client->menus[e->index].title;

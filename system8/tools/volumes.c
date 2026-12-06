@@ -14,6 +14,7 @@
 #define _GNU_SOURCE
 #include <sys/mount.h>
 
+#include "bootsplash.h"
 #include "disks.h"
 
 #define WHERE "/Volumes"
@@ -65,5 +66,7 @@ int main(void)
 		}
 		printf("volumes: %s is \"%s\"\n", dev, path + sizeof(WHERE));
 	}
+	if (!access("/System Folder/System", X_OK))
+		bootsplash_update(82, "Starting System 8\xE2\x80\xA6");
 	return 0;
 }

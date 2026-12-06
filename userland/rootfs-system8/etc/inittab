@@ -4,10 +4,12 @@
 # Mount the other disks, for the Finder to show.
 ::sysinit:/sbin/volumes
 
-# The desktop on the Mac's own screen and keyboard. When there was no disk
-# with System 8 on it, this is a root shell instead, as in the plain
-# system...
-tty1::respawn:/sbin/system8-session
+# The desktop on the Mac's own screen and keyboard. Left without a tty here
+# so BusyBox init does not write its "starting pid" line to tty1 (which
+# would trigger framebuffer console takeover over the boot screen); the
+# window server takes tty0/tty1 in graphics mode itself, and the fallback
+# shell attaches to tty1 via getty when no System 8 disk is found.
+::respawn:/sbin/system8-session
 # ...and there is always one on the modem port at 9600 8N1.
 ttyS0::respawn:/sbin/getty -n -l /sbin/rootshell -L ttyS0 9600 vt100
 

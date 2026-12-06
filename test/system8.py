@@ -8,6 +8,7 @@ whichever side of an emulator s8ctl has to run on, and knows enough about
 how the Finder lays a window out to find an icon by its name.
 """
 
+import base64
 import collections
 import os
 import pathlib
@@ -35,6 +36,36 @@ MENUBAR_H = 20
 DESK_RIGHT = 6
 DESK_TOP = 8
 DESK_STEP = CELL_H + 4
+
+# How Paint sets out its window (system8/apps/paint/main.c): tools two to a
+# row down the left, the choice of line under them, the picture beside
+# them, and two rows of patterns along the bottom.
+PAINT_CELL = 20
+PAINT_TOOLS_H = 10 * PAINT_CELL
+PAINT_LEFT = 2 * PAINT_CELL + 1
+PAINT_WIDTH_ROW = 11
+PAINT_STRIP_H = 33
+PAINT_PATTERN = 16
+PAINT_PATTERN_COLUMNS = 19
+PAINT_BAR = 15
+PAINT_FAT = 8
+PAINT_TOOLS = ("lasso", "marquee", "hand", "text", "bucket", "spray",
+               "brush", "pencil", "line", "eraser", "rect", "rect_fill",
+               "rrect", "rrect_fill", "oval", "oval_fill", "free",
+               "free_fill", "poly", "poly_fill")
+
+# How Write sets out its window (system8/apps/write): a ruler across the
+# top, with markers on its scale and buttons under it, then the text in a
+# column with a margin either side.
+WRITE_MARGIN = 12
+WRITE_COLUMN = 432
+WRITE_RULER_H = 30
+WRITE_TOP = 6
+WRITE_BUTTON_W = 21
+WRITE_BUTTON_Y = 21
+WRITE_GROUP_GAP = 10
+WRITE_BUTTONS = ("single", "half", "double", "left", "center", "right",
+                 "both")
 
 
 def fields(line: str) -> dict[str, str]:
@@ -188,6 +219,21 @@ class System8:
     self.ctl(f"type {text}")
     self.sync()
 
+  def write(self, text: str) -> None:
+    """Types text that may have spaces anywhere in it, and line ends.
+
+    "type" takes what it types from after the spaces that follow the word:
+    so a space is pressed as a key of its own, and so is Return.
+    """
+    for piece in re.findall(r" |\n|[^ \n]+", text):
+      if piece == " ":
+        self.ctl("key space")
+      elif piece == "\n":
+        self.ctl("key return")
+      else:
+        self.ctl(f"type {piece}")
+    self.sync()
+
   def drag(self, x: int, y: int, x2: int, y2: int) -> None:
     """Presses at one place and lets go at another, a step at a time.
 
@@ -305,6 +351,369 @@ def shown_names(folder: pathlib.Path) -> list[str]:
   return shown([p.name for p in folder.iterdir()])
 
 
+class Painting:
+  """A picture as Paint keeps one in a file: 576 by 720, black or white.
+
+  The file is 512 bytes of header (four bytes that say 2, then 38 patterns
+  of eight bytes each) and 720 rows of 72 bytes, each row squeezed by
+  itself: a count n below 128 has n + 1 bytes follow as they are, and one
+  above 128 has a single byte follow that stands for 257 - n of itself.
+  This reads and writes that with nothing of Paint's own, so that it can
+  say whether Paint has it right.
+  """
+
+  W, H, ROW = 576, 720, 72
+
+  def __init__(self) -> None:
+    self.rows = [bytearray(self.ROW) for _ in range(self.H)]
+    self.patterns = [bytes(8)] * 38
+
+  @classmethod
+  def from_bytes(cls, data: bytes) -> "Painting":
+    """Reads a file's contents.
+
+    Raises:
+      ValueError: they are not a picture.
+    """
+    if len(data) < 512 or data[:3] != bytes(3) or data[3] > 3:
+      raise ValueError("not a painting: no header")
+    picture = cls()
+    picture.patterns = [data[4 + 8 * i:12 + 8 * i] for i in range(38)]
+    at = 512
+    for y in range(cls.H):
+      row = bytearray()
+      while len(row) < cls.ROW:
+        if at >= len(data):
+          raise ValueError(f"not a painting: it ends in row {y}")
+        n = data[at]
+        at += 1
+        if n < 128:
+          row += data[at:at + n + 1]
+          at += n + 1
+        elif n > 128:
+          row += data[at:at + 1] * (257 - n)
+          at += 1
+      if len(row) != cls.ROW:
+        raise ValueError(f"not a painting: row {y} has {len(row)} bytes")
+      picture.rows[y] = row
+    return picture
+
+  def to_bytes(self) -> bytes:
+    """The picture as a file. Not squeezed the way Paint squeezes."""
+    out = bytearray(b"\0\0\0\2" + b"".join(self.patterns) + bytes(204))
+    for row in self.rows:
+      at = 0
+      while at < self.ROW:
+        run = 1
+        while at + run < self.ROW and run < 100 and row[at + run] == row[at]:
+          run += 1
+        if run >= 2:
+          out += bytes([257 - run, row[at]])
+        else:
+          # Alone: as it is, with up to two more for company.
+          run = min(3, self.ROW - at)
+          out += bytes([run - 1]) + row[at:at + run]
+        at += run
+    return bytes(out)
+
+  def get(self, x: int, y: int) -> int:
+    return self.rows[y][x >> 3] >> (7 - (x & 7)) & 1
+
+  def put(self, x: int, y: int, black: int = 1) -> None:
+    if 0 <= x < self.W and 0 <= y < self.H:
+      if black:
+        self.rows[y][x >> 3] |= 0x80 >> (x & 7)
+      else:
+        self.rows[y][x >> 3] &= ~(0x80 >> (x & 7))
+
+  def fill(self, x: int, y: int, w: int, h: int, black: int = 1) -> None:
+    for j in range(y, y + h):
+      for i in range(x, x + w):
+        self.put(i, j, black)
+
+  def frame(self, x: int, y: int, w: int, h: int) -> None:
+    """The outline of a rectangle, a pixel thick."""
+    self.fill(x, y, w, 1)
+    self.fill(x, y + h - 1, w, 1)
+    self.fill(x, y, 1, h)
+    self.fill(x + w - 1, y, 1, h)
+
+  def pattern_bit(self, pattern: int, x: int, y: int) -> int:
+    """What a pattern of the file's has at a pixel of the page."""
+    return self.patterns[pattern][y & 7] >> (7 - (x & 7)) & 1
+
+  def copy(self) -> "Painting":
+    other = Painting()
+    other.rows = [bytearray(r) for r in self.rows]
+    other.patterns = list(self.patterns)
+    return other
+
+  def differences(self, other: "Painting") -> list[tuple[int, int]]:
+    """The pixels that are not the same in the two."""
+    found = []
+    for y in range(self.H):
+      if self.rows[y] != other.rows[y]:
+        found += [(x, y) for x in range(self.W)
+                  if self.get(x, y) != other.get(x, y)]
+    return found
+
+  def __eq__(self, other: object) -> bool:
+    return isinstance(other, Painting) and self.rows == other.rows
+
+
+class PaintWindow:
+  """Where things are in Paint's window, for a test that works it."""
+
+  def __init__(self, s8: "System8", title: str) -> None:
+    """Finds the window with that title, which is taken to be Paint's."""
+    self.s8 = s8
+    window = s8.window(title)
+    self.x, self.y = pair(window["at"])
+    self.w, self.h = pair(window["size"], "x")
+
+  def tool(self, name: str, times: int = 1) -> None:
+    """Clicks one of the tools: PAINT_TOOLS has their names."""
+    n = PAINT_TOOLS.index(name)
+    self.s8.click(self.x + n % 2 * PAINT_CELL + PAINT_CELL // 2,
+                  self.y + n // 2 * PAINT_CELL + PAINT_CELL // 2, times)
+
+  def line_width(self, choice: int) -> None:
+    """Clicks one of the four thicknesses of line, 0 the thinnest."""
+    self.s8.click(self.x + PAINT_CELL,
+                  self.y + PAINT_TOOLS_H + 1 + choice * PAINT_WIDTH_ROW + 5)
+
+  def pattern(self, n: int) -> None:
+    """Clicks a pattern, by its number in the file's header."""
+    self.s8.click(
+        self.x + PAINT_LEFT + n % PAINT_PATTERN_COLUMNS * PAINT_PATTERN + 8,
+        self.y + self.h - PAINT_STRIP_H + 1 +
+        n // PAINT_PATTERN_COLUMNS * PAINT_PATTERN + 8)
+
+  def at(self, x: int, y: int) -> tuple[int, int]:
+    """Where on the screen a pixel of the picture is, if nothing is scrolled."""
+    return self.x + PAINT_LEFT + x, self.y + y
+
+  def canvas(self) -> tuple[int, int]:
+    """How much of the picture shows: width and height."""
+    return (self.w - PAINT_LEFT - PAINT_BAR,
+            self.h - PAINT_STRIP_H - PAINT_BAR)
+
+
+Look = collections.namedtuple("Look", "font size styles")
+
+
+class RichText:
+  """A document as Write keeps one in a file, read by this side's own rules.
+
+  The file is Rich Text: braces hold a group, and a backslash begins a word,
+  perhaps with a number after it, that says something about the text which
+  follows as far as the end of its group. This understands what Write
+  writes and the commoner other ways of saying the same, with nothing of
+  Write's own, so that it can say whether Write has it right.
+
+  Attributes:
+    text: The characters, with a line end between one paragraph and the next.
+    looks: For each character of text a Look: the name of its font, its size
+      in points, and which of "bold", "italic", "underline", "outline" and
+      "shadow" it is, as a frozenset.
+    paragraphs: For each paragraph a dictionary: "align" ("left", "center",
+      "right" or "both"); "left", "first" and "right", its indents in
+      pixels; and "spacing", in lines (1, 1.5 or 2).
+  """
+
+  _TOKEN = re.compile(r"\\([a-zA-Z]+)(-?\d+)? ?|\\'([0-9a-fA-F]{2})|"
+                      r"\\(.)|([{}])|([^\\{}]+)", re.DOTALL)
+  _STYLES = {"b": "bold", "i": "italic", "ul": "underline", "outl": "outline",
+             "shad": "shadow"}
+  _ALIGN = {"ql": "left", "qc": "center", "qr": "right", "qj": "both"}
+  _INDENT = {"li": "left", "fi": "first", "ri": "right"}
+  _NOT_TEXT = ("colortbl", "stylesheet", "info", "pict")
+
+  def __init__(self, data: bytes) -> None:
+    """Reads a file's contents.
+
+    Raises:
+      ValueError: they are not Rich Text.
+    """
+    source = data.decode("latin-1")
+    if not source.startswith("{\\rtf"):
+      raise ValueError("not Rich Text: it does not begin {\\rtf")
+    plain = {"align": "left", "left": 0, "first": 0, "right": 0, "spacing": 1}
+    state = {"font": 0, "size": 24, "styles": frozenset(), "para": plain,
+             "skip": False, "table": False}
+    stack = []
+    fonts: dict[int, str] = {}
+    entry, name = 0, ""
+    chars: list[tuple[str, tuple]] = []     # a character, and how it looks
+    self.paragraphs: list[dict] = []
+    ended = False       # the last thing was the end of a paragraph
+    stand_in = 0        # characters to pass over after a \u
+    half = 0            # the first of a pair of \u for one character
+
+    def add(text: str) -> None:
+      nonlocal ended
+      if text and not state["skip"]:
+        look = (state["font"], state["size"], state["styles"])
+        chars.extend((c, look) for c in text)
+        ended = False
+
+    for match in self._TOKEN.finditer(source):
+      word, number, hexa, symbol, brace, text = match.groups()
+      n = int(number) if number else None
+      if brace == "{":
+        stack.append(dict(state))
+      elif brace == "}":
+        if not stack:
+          break
+        state = stack.pop()
+      elif text is not None:
+        text = text.replace("\r", "").replace("\n", "")
+        text, stand_in = text[stand_in:], max(0, stand_in - len(text))
+        if state["table"] and not state["skip"]:
+          name += text
+          while ";" in name:
+            fonts[entry], _, name = name.partition(";")
+        elif not state["table"]:
+          add(text)
+      elif hexa is not None:
+        if stand_in:
+          stand_in -= 1
+        else:
+          add(bytes([int(hexa, 16)]).decode("cp1252", "replace"))
+      elif symbol is not None:
+        if symbol == "*":
+          state["skip"] = True
+        elif symbol in "\\{}":
+          add(symbol)
+      elif word == "u":
+        unit, stand_in = n % 65536, 1
+        if 0xD800 <= unit < 0xDC00:
+          half = unit
+        elif 0xDC00 <= unit < 0xE000:
+          add(chr(0x10000 + ((half - 0xD800) << 10) + unit - 0xDC00))
+        else:
+          add(chr(unit))
+      elif state["table"]:
+        if word == "f":
+          entry, name = n, ""
+      elif word == "fonttbl":
+        state["table"] = True
+      elif word in self._NOT_TEXT:
+        state["skip"] = True
+      elif word == "par":
+        if not state["skip"]:
+          look = (state["font"], state["size"], state["styles"])
+          chars.append(("\n", look))
+          self.paragraphs.append(dict(state["para"]))
+          ended = True
+      elif word == "tab":
+        add("\t")
+      elif word == "pard":
+        state["para"] = dict(plain)
+      elif word in self._ALIGN:
+        state["para"] = dict(state["para"], align=self._ALIGN[word])
+      elif word in self._INDENT:
+        state["para"] = dict(state["para"], **{self._INDENT[word]: n // 20})
+      elif word == "sl":
+        state["para"] = dict(state["para"], spacing=n / 240)
+      elif word == "f":
+        state["font"] = n
+      elif word == "fs":
+        state["size"] = n
+      elif word == "ulnone":
+        state["styles"] = state["styles"] - {"underline"}
+      elif word in self._STYLES:
+        style = {self._STYLES[word]}
+        state["styles"] = (state["styles"] - style if n == 0
+                           else state["styles"] | style)
+    if ended:
+      chars.pop()       # the last paragraph's end begins no other
+    else:
+      self.paragraphs.append(dict(state["para"]))
+    self.text = "".join(c for c, _ in chars)
+    self.looks = [Look(fonts.get(font, "?").strip(), size / 2, styles)
+                  for _, (font, size, styles) in chars]
+
+  def looks_of(self, part: str) -> set:
+    """The looks of the characters of part, where text first has it.
+
+    Raises:
+      ValueError: the text does not have it.
+    """
+    at = self.text.index(part)
+    return set(self.looks[at:at + len(part)])
+
+
+class WriteWindow:
+  """Where things are in Write's window, for a test that works it."""
+
+  def __init__(self, s8: "System8", title: str) -> None:
+    """Finds the window with that title, which is taken to be Write's."""
+    self.s8 = s8
+    window = s8.window(title)
+    self.x, self.y = pair(window["at"])
+    self.w, self.h = pair(window["size"], "x")
+
+  def button(self, name: str) -> None:
+    """Clicks one of the ruler's buttons: WRITE_BUTTONS has their names."""
+    n = WRITE_BUTTONS.index(name)
+    self.s8.ctl("fresh")
+    self.s8.click(self.x + WRITE_MARGIN + n * WRITE_BUTTON_W +
+                  (WRITE_GROUP_GAP if n >= 3 else 0) + WRITE_BUTTON_W // 2,
+                  self.y + WRITE_BUTTON_Y)
+
+  def drag_marker(self, which: str, start: int, end: int) -> None:
+    """Drags one of the ruler's markers along the scale.
+
+    Args:
+      which: "first", the one that hangs from the top; or "left" or "right",
+        the two that stand on the scale's line.
+      start: Where it is, in pixels from the left edge of the column.
+      end: Where to let it go.
+    """
+    y = self.y + (3 if which == "first" else 10)
+    self.s8.drag(self.x + WRITE_MARGIN + start, y,
+                 self.x + WRITE_MARGIN + end, y)
+
+  def at(self, x: int, y: int) -> tuple[int, int]:
+    """Where on the screen a point of the column of text is: x from its
+    left edge, y from the top of the document, if nothing is scrolled."""
+    return (self.x + WRITE_MARGIN + x,
+            self.y + WRITE_RULER_H + WRITE_TOP + y)
+
+  def below(self) -> tuple[int, int]:
+    """A point under the text, in a document that does not fill the window:
+    a click there puts the caret at the very end."""
+    return self.x + WRITE_MARGIN + 100, self.y + self.h - 8
+
+  def lines(self) -> list[tuple[int, int, int, int]]:
+    """The lines of ink in the column of text, from the top.
+
+    For each stretch of rows that have something in them that is not paper:
+    its top and bottom rows, counted from the top of the document, and its
+    leftmost and rightmost columns, from the left edge of the column. A
+    caret that is showing is ink too, and so is what is selected. Needs a
+    system that can say what its pixels are (HostSystem8).
+    """
+    self.s8.ctl("move 2 2")
+    width, height = WRITE_COLUMN + 4, self.h - WRITE_RULER_H - WRITE_TOP
+    seen = self.s8.pixels((self.x + WRITE_MARGIN - 2,
+                           self.y + WRITE_RULER_H + WRITE_TOP),
+                          (width, height))
+    found, top, left, right = [], None, width, -1
+    for y in range(height + 1):
+      row = seen[3 * y * width:3 * (y + 1) * width] if y < height else b""
+      inked = [x for x in range(len(row) // 3)
+               if row[3 * x:3 * x + 3] != b"\xff\xff\xff"]
+      if inked:
+        top = y if top is None else top
+        left, right = min(left, inked[0]), max(right, inked[-1])
+      elif top is not None:
+        found.append((top, y - 1, left - 2, right - 2))
+        top, left, right = None, width, -1
+    return found
+
+
 class HostSystem8(System8):
   """System 8 built for this machine, on a frame buffer that is memory."""
 
@@ -336,8 +745,12 @@ class HostSystem8(System8):
     # S8_COPY_PACE has the Finder take its time over copying anything big
     # enough to be copied behind the scenes: 80 ms for every 16 KB. A test
     # can then see a copy going on, and do something meanwhile.
+    # S8_SELF_CHECK has Write set its whole document out afresh after
+    # every change and say so if that is not what it had by setting out
+    # only the part that changed.
     self._env = dict(os.environ, S8_SOCKET=str(tmp / "s8"),
-                     ASAN_OPTIONS="detect_leaks=0", S8_COPY_PACE="80")
+                     ASAN_OPTIONS="detect_leaks=0", S8_COPY_PACE="80",
+                     S8_SELF_CHECK="1")
     LOGS.mkdir(parents=True, exist_ok=True)
     self.log_path = LOGS / log_name
     self._log = open(self.log_path, "wb")
@@ -380,11 +793,12 @@ class HostSystem8(System8):
                     for row in range(h))
 
   def complaints(self) -> list[str]:
-    """What the compiler's checks found wrong in any of the programs."""
+    """What the compiler's checks found wrong in any of the programs, and
+    what any of them found wrong with itself."""
     self._log.flush()
     text = self.log_path.read_text(errors="replace")
-    return re.findall(r"^.*(?:runtime error|AddressSanitizer).*$", text,
-                      re.MULTILINE)
+    return re.findall(r"^.*(?:runtime error|AddressSanitizer|self-check).*$",
+                      text, re.MULTILINE)
 
   def stop(self) -> Optional[int]:
     """Ends the server if it has not ended; returns its exit status."""
@@ -472,6 +886,13 @@ class QemuSystem8(System8):
     self.qemu.monitor.command(f"sendkey {keys}")
     time.sleep(0.4)
     self.sync()
+
+  def read_file(self, path: str) -> bytes:
+    """Fetches a file from the guest's disk, through the serial console."""
+    out, status = self.console.run(f"base64 {shell_quote(path)}", timeout=30)
+    if status != 0:
+      raise OSError(f"could not read {path} in guest: {out.strip()}")
+    return base64.b64decode("".join(out.split()))
 
   def picture(self, png: pathlib.Path) -> dict[str, int]:
     """Saves QEMU's own picture of the screen as a PNG file.

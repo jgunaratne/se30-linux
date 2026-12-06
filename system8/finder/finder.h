@@ -36,7 +36,10 @@ enum {
 	K_VOLUME,
 	K_TRASH,
 	K_APP,
+	K_MAC_APP,		/* classic 68k Mac OS application */
 	K_TEXT,
+	K_PAINT,		/* a picture: Paint's */
+	K_WRITE,		/* a document of Write's */
 	K_DOC,
 };
 

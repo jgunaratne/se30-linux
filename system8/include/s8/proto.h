@@ -18,7 +18,7 @@
 
 #include "s8/theme.h"
 
-#define S8_PROTO_VERSION	3
+#define S8_PROTO_VERSION	4
 #define S8_SOCKET_ENV		"S8_SOCKET"
 #define S8_SOCKET_DEFAULT	"/tmp/.system8"
 #define S8_MAX_MSG		8192
@@ -107,6 +107,27 @@ enum {
 					 * "About This Computer" and the like */
 #define S8_APP_RAW_CTRL		0x02	/* Control is not a second Command */
 #define S8_APP_HIDDEN		0x04	/* not listed among the programs */
+#define S8_APP_CLASSIC		0x08	/* classic 68k Mac OS compatibility */
+
+/* Mac OS Classic compatibility settings. */
+#define S8_CLASSIC_MEM_MIN	256
+#define S8_CLASSIC_MEM_DEFAULT	1024
+#define S8_CLASSIC_MEM_MAX	4096
+#define S8_CLASSIC_SYS_71	0x0710
+#define S8_CLASSIC_SYS_755	0x0755
+#define S8_CLASSIC_SYS_80	0x0800
+
+enum {
+	S8_CLASSIC_APPLY,	/* apply settings (quits classic apps if off) */
+	S8_CLASSIC_STOP,	/* quit all running classic apps */
+};
+
+typedef struct {
+	uint8_t enabled;	/* 1: classic Mac OS binaries/API enabled */
+	uint8_t reserved[3];
+	uint16_t mem_kb;	/* RAM allocated per classic app, in KB */
+	uint16_t sys_ver;	/* Mac OS version reported to Gestalt */
+} S8ClassicCfg;
 
 /* ---- from a program to the server ---- */
 enum {
@@ -133,6 +154,7 @@ enum {
 	S8_C_APPS,		/* S8Header alone; answered by S8_S_APPS */
 	S8_C_SCRAP_SET,		/* S8Scrap: put text on the clipboard */
 	S8_C_SCRAP_GET,		/* S8Header alone; answered by S8_S_SCRAP */
+	S8_C_CLASSIC_SET,	/* S8ClassicSet */
 };
 
 /* ---- from the server to a program ---- */
@@ -148,6 +170,7 @@ enum {
 	S8_S_PING,		/* S8Ping */
 	S8_S_APPS,		/* S8Apps */
 	S8_S_SCRAP,		/* S8Scrap */
+	S8_S_CLASSIC,		/* S8ClassicState */
 };
 
 typedef struct {
@@ -165,6 +188,9 @@ typedef struct {
 	uint16_t screen_w, screen_h;
 	uint16_t depth;		/* bits per pixel of the real screen */
 	S8Theme theme;
+	S8ClassicCfg classic;
+	uint16_t classic_running;
+	uint16_t pad;
 } S8Welcome;
 
 typedef struct {
@@ -388,9 +414,25 @@ typedef struct {
 	uint16_t count;
 	struct {
 		int32_t pid;
+		uint16_t flags;		/* S8_APP_* */
+		uint16_t pad;
 		char name[S8_NAME_MAX];
 		char icon[S8_NAME_MAX];
 	} apps[S8_APPS_MAX];
 } S8Apps;
+
+typedef struct {
+	S8Header hdr;
+	S8ClassicCfg cfg;
+	uint16_t action;		/* S8_CLASSIC_* */
+	uint16_t pad;
+} S8ClassicSet;
+
+typedef struct {
+	S8Header hdr;
+	S8ClassicCfg cfg;
+	uint16_t running;		/* classic apps currently running */
+	uint16_t pad;
+} S8ClassicState;
 
 #endif

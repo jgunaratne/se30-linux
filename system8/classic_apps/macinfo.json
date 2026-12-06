@@ -1,0 +1,50 @@
+{
+  "name": "Mac Info 68k",
+  "creator": "MINF",
+  "version": "1.0 (68k)",
+  "source": "macinfo.c",
+  "windows": [
+    {
+      "id": 128,
+      "title": "Mac Info 68k",
+      "bounds": [64, 80, 260, 380],
+      "proc": 4,
+      "visible": true,
+      "go_away": true
+    }
+  ],
+  "mbars": [
+    { "id": 128, "menus": [128, 129] }
+  ],
+  "menus": [
+    {
+      "id": 128,
+      "title": "APPLE",
+      "items": [
+        { "text": "About Mac Info 68k..." }
+      ]
+    },
+    {
+      "id": 129,
+      "title": "File",
+      "items": [
+        { "text": "Copy Info", "key": "C" },
+        { "text": "Refresh", "key": "R" },
+        { "text": "-" },
+        { "text": "Quit", "key": "Q" }
+      ]
+    }
+  ],
+  "str_lists": [
+    {
+      "id": 128,
+      "strings": [
+        "Mac Info 68k (Classic Binary)",
+        "System Version:",
+        "Processor:",
+        "Guest Memory:",
+        "Free Heap:"
+      ]
+    }
+  ]
+}

@@ -92,6 +92,7 @@
 #define S2_FLAG_PAUSE	2		/* wait for a click before starting Linux */
 #define S2_FLAG_PROBE	4		/* look for RAM the ROM did not report */
 #define S2_FLAG_BASILISK	8	/* the kernel is the one for Basilisk II */
+#define S2_FLAG_SPLASH	16		/* show "Welcome to Macintosh" splash */
 
 /*
  * When stage 2 gives up it says why on the screen, and leaves the address
