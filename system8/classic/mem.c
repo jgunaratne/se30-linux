@@ -1,10 +1,68 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /* Guest address space, Low-Memory Globals, Master Pointers, and Heap. */
+#define _GNU_SOURCE
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
+#include <sys/mman.h>
+#ifdef __m68k__
+#include <sys/syscall.h>
+#include <asm/cachectl.h>
+#endif
 
 #include "classic.h"
+
+void vm_cache_flush(const MacVM *vm, uint32_t addr, uint32_t len)
+{
+#ifdef __m68k__
+	uint32_t start, end;
+
+	if (!vm || !vm->native_m68k || !len)
+		return;
+	addr = vm_norm_addr(vm, addr);
+	if (addr >= vm->ram_size)
+		return;
+	if (len > vm->ram_size - addr)
+		len = vm->ram_size - addr;
+	start = addr & ~4095u;
+	end = (addr + len + 4095u) & ~4095u;
+	if (end > vm->ram_size)
+		end = vm->ram_size;
+	if (end > start)
+		syscall(SYS_cacheflush, (unsigned long)start,
+			FLUSH_SCOPE_PAGE, FLUSH_CACHE_BOTH,
+			(unsigned long)(end - start));
+#else
+	(void)vm;
+	(void)addr;
+	(void)len;
+#endif
+}
+
+#ifdef __m68k__
+static int range_is_unmapped(uint32_t limit)
+{
+	FILE *f = fopen("/proc/self/maps", "r");
+	char line[256];
+
+	if (!f)
+		return 0;
+	while (fgets(line, sizeof(line), f)) {
+		unsigned long lo = 0, hi = 0;
+
+		if (sscanf(line, "%lx-%lx", &lo, &hi) == 2 && lo < limit) {
+			fclose(f);
+			return 0;
+		}
+	}
+	fclose(f);
+	return 1;
+}
+#endif
+
+#define MAC_INIT_BLOCKS		256
 
 uint32_t vm_ticks(void)
 {
@@ -31,7 +89,10 @@ void vm_init_lowmem_defaults(MacVM *vm)
 	/* Synthetic ExitToShell return trampoline at MAC_EXIT_STUB. */
 	vm_wr16(vm, MAC_EXIT_STUB, 0xA9F4);	/* _ExitToShell */
 	vm_wr16(vm, MAC_EXIT_STUB + 2, 0x4E75);	/* RTS */
-	vm_wr16(vm, MAC_CALLBACK_RET, 0x4E71);	/* NOP sentinel */
+	vm_wr16(vm, MAC_CALLBACK_RET, 0x4AFC);	/* ILLEGAL sentinel (native) */
+	vm_wr16(vm, MAC_TRAP_STUB, 0x4E75);	/* RTS */
+	vm_wr16(vm, MAC_UNIMPL_TRAP, 0x4E75);	/* RTS */
+	vm_cache_flush(vm, MAC_STUB_BASE, 64);
 
 	/* Synthetic 128K+ / Mac II ROM header at MAC_ROM_STUB. */
 	vm_wr16(vm, MAC_ROM_STUB + 8, 0x0178);	/* ROM version (Mac II/SE30) */
@@ -61,16 +122,97 @@ void vm_init_lowmem_defaults(MacVM *vm)
 	vm_sync_lowmem(vm);
 }
 
+void vm_block_set_name(MacBlock *b, const char *name)
+{
+	free(b->rsrc_name);
+	b->rsrc_name = 0;
+	if (name && name[0]) {
+		size_t n = strlen(name);
+
+		if (n > 63)
+			n = 63;
+		b->rsrc_name = malloc(n + 1);
+		if (b->rsrc_name) {
+			memcpy(b->rsrc_name, name, n);
+			b->rsrc_name[n] = 0;
+		}
+	}
+}
+
+void vm_free_ui_tables(MacVM *vm)
+{
+	int i;
+
+	for (i = 0; i < MAC_MAX_DIALOGS; i++) {
+		free(vm->dialogs[i].items);
+		vm->dialogs[i].items = 0;
+		vm->dialogs[i].used = 0;
+		vm->dialogs[i].item_count = 0;
+	}
+	for (i = 0; i < MAC_MAX_MENUS; i++) {
+		free(vm->menus[i].items);
+		vm->menus[i].items = 0;
+		vm->menus[i].used = 0;
+		vm->menus[i].count = 0;
+	}
+	vm->mbar_count = 0;
+}
+
 int vm_init(MacVM *vm, uint32_t ram_bytes)
 {
+	void *p;
+
 	memset(vm, 0, sizeof(*vm));
 	if (ram_bytes < 256u * 1024u)
 		ram_bytes = 256u * 1024u;
 	if (ram_bytes > 4096u * 1024u)
 		ram_bytes = 4096u * 1024u;
-	vm->ram = calloc(1, ram_bytes);
-	if (!vm->ram)
+#ifdef __m68k__
+	{
+		const char *interp = getenv("S8_CLASSIC_INTERP");
+
+		if ((!interp || *interp != '1') &&
+		    range_is_unmapped(ram_bytes)) {
+			p = mmap((void *)0, ram_bytes,
+				 PROT_READ | PROT_WRITE | PROT_EXEC,
+				 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+				 -1, 0);
+			if (p == (void *)0) {
+				vm->ram = (uint8_t *)0;
+				vm->ram_is_mmap = 1;
+				vm->ram_mapped = 1;
+				vm->native_m68k = 1;
+			}
+		}
+	}
+#endif
+	if (!vm->ram_mapped) {
+		p = mmap(0, ram_bytes, PROT_READ | PROT_WRITE,
+			 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		if (p != MAP_FAILED) {
+			vm->ram = (uint8_t *)p;
+			vm->ram_is_mmap = 1;
+			vm->ram_mapped = 1;
+		} else {
+			vm->ram = calloc(1, ram_bytes);
+			vm->ram_is_mmap = 0;
+			vm->ram_mapped = vm->ram != 0;
+		}
+	}
+	if (!vm->ram_mapped)
 		return -1;
+	vm->blocks = calloc(MAC_INIT_BLOCKS, sizeof(*vm->blocks));
+	if (!vm->blocks) {
+		if (vm->ram_is_mmap)
+			munmap(vm->ram, ram_bytes);
+		else
+			free(vm->ram);
+		vm->ram = 0;
+		vm->ram_mapped = 0;
+		vm->native_m68k = 0;
+		return -1;
+	}
+	vm->block_cap = MAC_INIT_BLOCKS;
 	vm->ram_size = ram_bytes;
 	vm->ram_limit = ram_bytes >= 4u ? ram_bytes - 4u : 0;
 	vm->heap_start = MAC_HEAP_BASE;
@@ -87,16 +229,33 @@ void vm_free(MacVM *vm)
 	int i;
 
 	vm_close_all_windows(vm);
+	vm_free_ui_tables(vm);
 	for (i = 0; i < MAC_MAX_RESFILES; i++) {
 		if (vm->res_files[i].used) {
 			s8_rsrc_free(&vm->res_files[i].map);
-			free(vm->res_files[i].raw);
+			s8_mac_unmap(&vm->res_files[i].file_map);
 			vm->res_files[i].used = 0;
 		}
 	}
-	free(vm->ram);
-	vm->ram = 0;
+	if (vm->blocks) {
+		for (i = 0; i < vm->block_cap; i++)
+			free(vm->blocks[i].rsrc_name);
+		free(vm->blocks);
+		vm->blocks = 0;
+		vm->block_cap = 0;
+	}
+	if (vm->ram_mapped) {
+		if (vm->ram_is_mmap)
+			munmap(vm->ram, vm->ram_size);
+		else
+			free(vm->ram);
+		vm->ram = 0;
+		vm->ram_mapped = 0;
+	}
 	vm->ram_size = 0;
+	vm->ram_limit = 0;
+	vm->ram_is_mmap = 0;
+	vm->native_m68k = 0;
 }
 
 void vm_sync_lowmem_at(MacVM *vm, uint32_t ticks)
@@ -228,7 +387,7 @@ static uint32_t find_gap(const MacVM *vm, uint32_t need)
 		uint32_t next_blk = vm->heap_end;
 		int i;
 
-		for (i = 0; i < MAC_MAX_BLOCKS; i++) {
+		for (i = 0; i < vm->block_cap; i++) {
 			const MacBlock *b = &vm->blocks[i];
 			uint32_t bend;
 
@@ -253,33 +412,148 @@ static uint32_t find_gap(const MacVM *vm, uint32_t need)
 	}
 }
 
+void vm_purge_mem(MacVM *vm, uint32_t needed)
+{
+	int i;
+
+	for (i = 0; i < vm->block_cap; i++) {
+		MacBlock *b = &vm->blocks[i];
+
+		if (!b->used || b->mp_idx < 0 || !b->addr)
+			continue;
+		if (!(b->state & 0x40u) || (b->state & 0x80u))
+			continue;
+		b->addr = 0;
+		b->size = 0;
+		if (b->is_rsrc)
+			b->rsrc_unloaded = 1;
+		vm_wr32(vm, MAC_MP_BASE + (uint32_t)b->mp_idx * 4u, 0);
+		if (needed && find_gap(vm, needed))
+			return;
+	}
+}
+
+uint32_t vm_compact_mem(MacVM *vm, uint32_t needed)
+{
+	uint32_t cursor = vm->heap_start;
+
+	for (;;) {
+		int best = -1, i;
+		uint32_t best_addr = vm->heap_end;
+
+		for (i = 0; i < vm->block_cap; i++) {
+			const MacBlock *b = &vm->blocks[i];
+
+			if (!b->used || !b->addr)
+				continue;
+			if (b->addr >= cursor && b->addr < best_addr) {
+				best_addr = b->addr;
+				best = i;
+			}
+		}
+		if (best < 0)
+			break;
+		{
+			MacBlock *b = &vm->blocks[best];
+			uint32_t span = align4(b->size ? b->size : 4);
+
+			if (b->mp_idx >= 0 && !(b->state & 0x80u)) {
+				uint32_t dst;
+
+				b->used = 0;
+				dst = find_gap(vm, b->size);
+				b->used = 1;
+				if (dst && dst < b->addr) {
+					if (b->size) {
+						memmove(vm->ram + dst,
+							vm->ram + b->addr,
+							b->size);
+						vm_cache_flush(vm, dst,
+							       b->size);
+					}
+					b->addr = dst;
+					vm_wr32(vm,
+						MAC_MP_BASE +
+							(uint32_t)b->mp_idx *
+								4u,
+						dst);
+					if (needed && find_gap(vm, needed))
+						return vm_max_block(vm);
+				}
+			}
+			cursor = best_addr + span;
+		}
+	}
+	return vm_max_block(vm);
+}
+
+static uint32_t find_gap_with_reclaim(MacVM *vm, uint32_t need)
+{
+	uint32_t addr = find_gap(vm, need);
+
+	if (addr)
+		return addr;
+	vm_purge_mem(vm, need);
+	addr = find_gap(vm, need);
+	if (addr)
+		return addr;
+	vm_compact_mem(vm, need);
+	return find_gap(vm, need);
+}
+
+static int grow_blocks(MacVM *vm)
+{
+	int next = vm->block_cap ? vm->block_cap * 2 : MAC_INIT_BLOCKS;
+	MacBlock *nb;
+
+	if (vm->block_cap >= MAC_MAX_BLOCKS)
+		return -1;
+	if (next > MAC_MAX_BLOCKS)
+		next = MAC_MAX_BLOCKS;
+	nb = realloc(vm->blocks, (size_t)next * sizeof(*nb));
+	if (!nb)
+		return -1;
+	memset(nb + vm->block_cap, 0,
+	       (size_t)(next - vm->block_cap) * sizeof(*nb));
+	vm->blocks = nb;
+	vm->block_cap = next;
+	return 0;
+}
+
 static MacBlock *alloc_block(MacVM *vm, uint32_t size, int clear, int mp_idx)
 {
 	uint32_t addr;
 	int i, slot = -1;
 
-	for (i = 0; i < MAC_MAX_BLOCKS; i++) {
+	for (i = 0; i < vm->block_cap; i++) {
 		if (!vm->blocks[i].used) {
 			slot = i;
 			break;
 		}
 	}
 	if (slot < 0) {
+		int old_cap = vm->block_cap;
+
+		if (grow_blocks(vm) == 0)
+			slot = old_cap;
+	}
+	if (slot < 0) {
 		vm->mem_err = memFullErr;
 		return 0;
 	}
-	addr = find_gap(vm, size);
+	addr = find_gap_with_reclaim(vm, size);
 	if (!addr) {
 		vm->mem_err = memFullErr;
 		return 0;
 	}
 	if (clear && size)
 		memset(vm->ram + addr, 0, size);
+	free(vm->blocks[slot].rsrc_name);
 	memset(&vm->blocks[slot], 0, sizeof(vm->blocks[slot]));
 	vm->blocks[slot].used = 1;
 	vm->blocks[slot].addr = addr;
 	vm->blocks[slot].size = size;
-	vm->blocks[slot].mp_idx = mp_idx;
+	vm->blocks[slot].mp_idx = (int16_t)mp_idx;
 	vm->mem_err = noErr;
 	return &vm->blocks[slot];
 }
@@ -296,7 +570,7 @@ static MacBlock *find_ptr_block(MacVM *vm, uint32_t addr)
 	int i;
 
 	addr = vm_norm_addr(vm, addr);
-	for (i = 0; i < MAC_MAX_BLOCKS; i++)
+	for (i = 0; i < vm->block_cap; i++)
 		if (vm->blocks[i].used && vm->blocks[i].mp_idx < 0 &&
 		    vm->blocks[i].addr == addr)
 			return &vm->blocks[i];
@@ -308,6 +582,8 @@ void vm_free_ptr(MacVM *vm, uint32_t addr)
 	MacBlock *b = find_ptr_block(vm, addr);
 
 	if (b) {
+		free(b->rsrc_name);
+		b->rsrc_name = 0;
 		b->used = 0;
 		vm->mem_err = noErr;
 	} else {
@@ -380,7 +656,7 @@ MacBlock *vm_find_handle_block(MacVM *vm, uint32_t handle)
 	    (handle & 3u))
 		return 0;
 	mp = (handle - MAC_MP_BASE) / 4u;
-	for (i = 0; i < MAC_MAX_BLOCKS; i++)
+	for (i = 0; i < vm->block_cap; i++)
 		if (vm->blocks[i].used && vm->blocks[i].mp_idx == (int)mp)
 			return &vm->blocks[i];
 	return 0;
@@ -396,6 +672,8 @@ void vm_free_handle(MacVM *vm, uint32_t handle)
 	}
 	vm->mp_used[b->mp_idx] = 0;
 	vm_wr32(vm, MAC_MP_BASE + (uint32_t)b->mp_idx * 4u, 0);
+	free(b->rsrc_name);
+	b->rsrc_name = 0;
 	b->used = 0;
 	vm->mem_err = noErr;
 }
@@ -438,13 +716,19 @@ int vm_set_handle_size(MacVM *vm, uint32_t handle, uint32_t new_size)
 	/* Temporarily mark unused if unlocked so find_gap can relocate. */
 	b->used = 0;
 	fresh = find_gap(vm, new_size);
+	if (!fresh) {
+		vm_purge_mem(vm, new_size);
+		fresh = find_gap(vm, new_size);
+	}
 	b->used = 1;
 	if (!fresh) {
 		vm->mem_err = memFullErr;
 		return -1;
 	}
-	if (old_addr && fresh != old_addr && old_size)
+	if (old_addr && fresh != old_addr && old_size) {
 		memmove(vm->ram + fresh, vm->ram + old_addr, old_size);
+		vm_cache_flush(vm, fresh, old_size);
+	}
 	b->addr = fresh;
 	b->size = new_size;
 	b->rsrc_unloaded = 0;
@@ -480,7 +764,7 @@ int vm_realloc_handle(MacVM *vm, uint32_t handle, uint32_t new_size)
 	}
 	b->addr = 0;
 	b->size = 0;
-	fresh = find_gap(vm, new_size);
+	fresh = find_gap_with_reclaim(vm, new_size);
 	if (!fresh) {
 		vm_wr32(vm, MAC_MP_BASE + (uint32_t)b->mp_idx * 4u, 0);
 		vm->mem_err = memFullErr;
@@ -499,7 +783,7 @@ uint32_t vm_free_mem(const MacVM *vm)
 	uint32_t used = 0;
 	int i;
 
-	for (i = 0; i < MAC_MAX_BLOCKS; i++)
+	for (i = 0; i < vm->block_cap; i++)
 		if (vm->blocks[i].used && vm->blocks[i].addr)
 			used += align4(vm->blocks[i].size ? vm->blocks[i].size : 4);
 	return vm->heap_end > vm->heap_start + used
@@ -514,7 +798,7 @@ uint32_t vm_max_block(const MacVM *vm)
 		uint32_t next_blk = vm->heap_end;
 		int i;
 
-		for (i = 0; i < MAC_MAX_BLOCKS; i++) {
+		for (i = 0; i < vm->block_cap; i++) {
 			const MacBlock *b = &vm->blocks[i];
 			uint32_t bend;
 

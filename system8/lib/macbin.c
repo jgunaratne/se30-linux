@@ -8,6 +8,7 @@
 #include <string.h>
 #include <strings.h>
 #include <unistd.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 
 #include "s8/macbin.h"
@@ -196,41 +197,44 @@ const S8Rsrc *s8_rsrc_ind(const S8RsrcMap *map, uint32_t type, int index_1based)
 	return 0;
 }
 
-/* ---- File reading helpers ---- */
+/* ---- File reading & read-only mmap helpers ---- */
 
-static uint8_t *read_file_all(const char *path, size_t *len_out)
+static const uint8_t *map_file_ro(const char *path, size_t *len_out)
 {
 	struct stat st;
-	uint8_t *buf;
-	size_t done = 0;
+	void *p;
 	int fd;
 
+	*len_out = 0;
 	fd = open(path, O_RDONLY | O_CLOEXEC);
 	if (fd < 0)
 		return 0;
 	if (fstat(fd, &st) || !S_ISREG(st.st_mode) ||
-	    st.st_size < 0 || st.st_size > MAC_MAX_FORK) {
+	    st.st_size <= 0 || st.st_size > MAC_MAX_FORK) {
 		close(fd);
 		return 0;
 	}
-	buf = malloc(st.st_size ? (size_t)st.st_size : 1);
-	if (!buf) {
-		close(fd);
-		return 0;
-	}
-	while (done < (size_t)st.st_size) {
-		ssize_t n = read(fd, buf + done, (size_t)st.st_size - done);
-
-		if (n <= 0) {
-			free(buf);
-			close(fd);
-			return 0;
-		}
-		done += (size_t)n;
-	}
+	p = mmap(0, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
 	close(fd);
-	*len_out = done;
-	return buf;
+	if (p == MAP_FAILED)
+		return 0;
+	*len_out = (size_t)st.st_size;
+	return (const uint8_t *)p;
+}
+
+static void unmap_file_ro(const uint8_t *p, size_t len)
+{
+	if (p && len)
+		munmap((void *)p, len);
+}
+
+void s8_mac_unmap(S8MacMap *map)
+{
+	if (!map)
+		return;
+	if (map->map_base && map->map_len)
+		munmap(map->map_base, map->map_len);
+	memset(map, 0, sizeof(*map));
 }
 
 static int inspect_rsrc_meta(const uint8_t *rsrc, size_t rlen, S8MacInfo *info)
@@ -351,76 +355,94 @@ static void sidecar_path(const char *path, const char *prefix, char *out,
 		snprintf(out, room, "%s%s", prefix, path);
 }
 
-int s8_mac_load_forks(const char *path, uint8_t **data_out, size_t *dlen_out,
-		      uint8_t **rsrc_out, size_t *rlen_out, S8MacInfo *info_out)
+static int map_forks_internal(const char *path,
+			      const uint8_t **data_base, size_t *data_map_len,
+			      const uint8_t **data_ptr, size_t *dlen_out,
+			      S8MacMap *rmap_out, S8MacInfo *info_out)
 {
 	S8MacInfo info;
 	struct stat st;
-	uint8_t *raw = 0, *rsrc = 0, *data = 0;
-	size_t raw_len = 0, rlen = 0, dlen = 0;
+	const uint8_t *raw = 0, *rbase = 0;
+	size_t raw_len = 0, rmap_len = 0;
 	char side[1100];
-	uint32_t doff, dl, roff, rl;
+	uint32_t doff = 0, dl = 0, roff = 0, rl = 0;
 
 	memset(&info, 0, sizeof(info));
-	if (data_out)
-		*data_out = 0;
+	if (data_base)
+		*data_base = 0;
+	if (data_map_len)
+		*data_map_len = 0;
+	if (data_ptr)
+		*data_ptr = 0;
 	if (dlen_out)
 		*dlen_out = 0;
-	if (rsrc_out)
-		*rsrc_out = 0;
-	if (rlen_out)
-		*rlen_out = 0;
+	if (rmap_out)
+		memset(rmap_out, 0, sizeof(*rmap_out));
 
 	if (!path || stat(path, &st) || !S_ISREG(st.st_mode))
 		return -1;
 
-	/* 1. Try MacBinary II/III or raw resource fork directly from path. */
-	raw = read_file_all(path, &raw_len);
+	/* 1. Try MacBinary II/III directly from path (zero-copy mmap). */
+	raw = map_file_ro(path, &raw_len);
 	if (raw && raw_len >= 128 &&
 	    parse_macbinary_hdr(raw, raw_len, &doff, &dl, &roff, &rl, &info) &&
 	    rl >= 256) {
 		if (!inspect_rsrc_meta(raw + roff, rl, &info)) {
-			if (data_out && dl) {
-				data = malloc(dl);
-				if (data)
-					memcpy(data, raw + doff, dl);
-				dlen = dl;
+			if (data_ptr && dl) {
+				*data_ptr = raw + doff;
+				*dlen_out = dl;
 			}
-			if (rsrc_out) {
-				rsrc = malloc(rl);
-				if (rsrc)
-					memcpy(rsrc, raw + roff, rl);
-				rlen = rl;
+			if (rmap_out) {
+				rmap_out->rsrc = raw + roff;
+				rmap_out->rsrc_len = rl;
+				rmap_out->map_base = (void *)raw;
+				rmap_out->map_len = raw_len;
+				raw = 0;
+			} else if (data_base && dl) {
+				*data_base = raw;
+				*data_map_len = raw_len;
+				raw = 0;
 			}
-			free(raw);
-			goto done;
+			if (raw)
+				unmap_file_ro(raw, raw_len);
+			if (info_out)
+				*info_out = info;
+			return 0;
 		}
 		memset(&info, 0, sizeof(info));
 	}
 
 	/* 2. Linux HFS resource fork: <path>/rsrc. */
 	snprintf(side, sizeof(side), "%s/rsrc", path);
-	rsrc = read_file_all(side, &rlen);
-	if (rsrc && rlen >= 256) {
+	rbase = map_file_ro(side, &rmap_len);
+	if (rbase && rmap_len >= 256) {
 		info.format = S8_MAC_HFS;
 		info.type = s8_fourcc('A', 'P', 'P', 'L');
 		info.data_len = (uint32_t)raw_len;
-		info.rsrc_len = (uint32_t)rlen;
-		if (!inspect_rsrc_meta(rsrc, rlen, &info)) {
-			if (data_out) {
-				data = raw;
-				dlen = raw_len;
+		info.rsrc_len = (uint32_t)rmap_len;
+		if (!inspect_rsrc_meta(rbase, rmap_len, &info)) {
+			if (data_base && data_ptr && raw && raw_len) {
+				*data_base = raw;
+				*data_map_len = raw_len;
+				*data_ptr = raw;
+				*dlen_out = raw_len;
 				raw = 0;
 			}
-			if (!rsrc_out) {
-				free(rsrc);
-				rsrc = 0;
+			if (rmap_out) {
+				rmap_out->rsrc = rbase;
+				rmap_out->rsrc_len = rmap_len;
+				rmap_out->map_base = (void *)rbase;
+				rmap_out->map_len = rmap_len;
+				rbase = 0;
 			}
-			free(raw);
-			goto done;
+			unmap_file_ro(rbase, rmap_len);
+			unmap_file_ro(raw, raw_len);
+			if (info_out)
+				*info_out = info;
+			return 0;
 		}
-		free(rsrc);
-		rsrc = 0;
+		unmap_file_ro(rbase, rmap_len);
+		rbase = 0;
 		memset(&info, 0, sizeof(info));
 	}
 
@@ -430,11 +452,11 @@ int s8_mac_load_forks(const char *path, uint8_t **data_out, size_t *dlen_out,
 		int k;
 
 		for (k = 0; k < 2; k++) {
-			uint8_t *ad;
+			const uint8_t *ad;
 			size_t ad_len;
 
 			sidecar_path(path, prefixes[k], side, sizeof(side));
-			ad = read_file_all(side, &ad_len);
+			ad = map_file_ro(side, &ad_len);
 			if (!ad)
 				continue;
 			if (parse_appledouble(ad, ad_len, &roff, &rl,
@@ -443,23 +465,29 @@ int s8_mac_load_forks(const char *path, uint8_t **data_out, size_t *dlen_out,
 				info.data_len = (uint32_t)raw_len;
 				info.rsrc_len = rl;
 				if (!inspect_rsrc_meta(ad + roff, rl, &info)) {
-					if (data_out) {
-						data = raw;
-						dlen = raw_len;
+					if (data_base && data_ptr && raw &&
+					    raw_len) {
+						*data_base = raw;
+						*data_map_len = raw_len;
+						*data_ptr = raw;
+						*dlen_out = raw_len;
 						raw = 0;
 					}
-					if (rsrc_out) {
-						rsrc = malloc(rl);
-						if (rsrc)
-							memcpy(rsrc, ad + roff, rl);
-						rlen = rl;
+					if (rmap_out) {
+						rmap_out->rsrc = ad + roff;
+						rmap_out->rsrc_len = rl;
+						rmap_out->map_base = (void *)ad;
+						rmap_out->map_len = ad_len;
+						ad = 0;
 					}
-					free(ad);
-					free(raw);
-					goto done;
+					unmap_file_ro(ad, ad_len);
+					unmap_file_ro(raw, raw_len);
+					if (info_out)
+						*info_out = info;
+					return 0;
 				}
 			}
-			free(ad);
+			unmap_file_ro(ad, ad_len);
 			memset(&info, 0, sizeof(info));
 		}
 	}
@@ -470,30 +498,88 @@ int s8_mac_load_forks(const char *path, uint8_t **data_out, size_t *dlen_out,
 		info.type = s8_fourcc('A', 'P', 'P', 'L');
 		info.rsrc_len = (uint32_t)raw_len;
 		if (!inspect_rsrc_meta(raw, raw_len, &info)) {
-			if (rsrc_out) {
-				rsrc = raw;
-				rlen = raw_len;
+			if (rmap_out) {
+				rmap_out->rsrc = raw;
+				rmap_out->rsrc_len = raw_len;
+				rmap_out->map_base = (void *)raw;
+				rmap_out->map_len = raw_len;
 				raw = 0;
 			}
-			free(raw);
-			goto done;
+			unmap_file_ro(raw, raw_len);
+			if (info_out)
+				*info_out = info;
+			return 0;
 		}
 	}
 
-	free(raw);
+	unmap_file_ro(raw, raw_len);
 	return -1;
+}
 
-done:
+int s8_mac_map_rsrc(const char *path, S8MacMap *out, S8MacInfo *info_out)
+{
+	if (!out)
+		return -1;
+	return map_forks_internal(path, 0, 0, 0, 0, out, info_out);
+}
+
+int s8_mac_load_forks(const char *path, uint8_t **data_out, size_t *dlen_out,
+		      uint8_t **rsrc_out, size_t *rlen_out, S8MacInfo *info_out)
+{
+	const uint8_t *dbase = 0, *dptr = 0;
+	size_t dmap_len = 0, dlen = 0;
+	S8MacMap rmap;
+	S8MacInfo info;
+	uint8_t *data = 0, *rsrc = 0;
+
+	memset(&rmap, 0, sizeof(rmap));
+	memset(&info, 0, sizeof(info));
+	if (data_out)
+		*data_out = 0;
+	if (dlen_out)
+		*dlen_out = 0;
+	if (rsrc_out)
+		*rsrc_out = 0;
+	if (rlen_out)
+		*rlen_out = 0;
+
+	if (map_forks_internal(path, data_out ? &dbase : 0,
+			       data_out ? &dmap_len : 0,
+			       data_out ? &dptr : 0, data_out ? &dlen : 0,
+			       (rsrc_out || data_out) ? &rmap : 0, &info))
+		return -1;
+
+	if (data_out && dptr && dlen) {
+		data = malloc(dlen);
+		if (!data) {
+			unmap_file_ro(dbase, dmap_len);
+			s8_mac_unmap(&rmap);
+			return -1;
+		}
+		memcpy(data, dptr, dlen);
+	}
+	if (rsrc_out && rmap.rsrc && rmap.rsrc_len) {
+		rsrc = malloc(rmap.rsrc_len);
+		if (!rsrc) {
+			free(data);
+			unmap_file_ro(dbase, dmap_len);
+			s8_mac_unmap(&rmap);
+			return -1;
+		}
+		memcpy(rsrc, rmap.rsrc, rmap.rsrc_len);
+	}
+	if (dlen_out)
+		*dlen_out = data ? dlen : 0;
+	if (rlen_out)
+		*rlen_out = rsrc ? rmap.rsrc_len : 0;
 	if (data_out)
 		*data_out = data;
-	if (dlen_out)
-		*dlen_out = dlen;
 	if (rsrc_out)
 		*rsrc_out = rsrc;
-	if (rlen_out)
-		*rlen_out = rlen;
 	if (info_out)
 		*info_out = info;
+	unmap_file_ro(dbase, dmap_len);
+	s8_mac_unmap(&rmap);
 	return 0;
 }
 
@@ -912,21 +998,20 @@ static int find_creator_icon_in_dir(const char *dir_path, uint32_t creator,
 					&mi) &&
 		    mi.type == s8_fourcc('A', 'P', 'P', 'L') &&
 		    mi.creator == creator && mi.rsrc_len >= 256) {
-			uint8_t *rsrc = 0;
-			size_t rlen = 0;
+			S8MacMap rmap;
 
-			if (!s8_mac_load_forks(full, 0, 0, &rsrc, &rlen, 0) &&
-			    rsrc) {
+			if (!s8_mac_map_rsrc(full, &rmap, 0) && rmap.rsrc) {
 				S8RsrcMap map;
 				int ok = -1;
 
-				if (!s8_rsrc_parse(rsrc, rlen, &map)) {
+				if (!s8_rsrc_parse(rmap.rsrc, rmap.rsrc_len,
+						   &map)) {
 					ok = s8_mac_extract_icon(&map,
 								 file_type,
 								 out);
 					s8_rsrc_free(&map);
 				}
-				free(rsrc);
+				s8_mac_unmap(&rmap);
 				if (!ok) {
 					closedir(d);
 					return 0;
@@ -944,8 +1029,6 @@ int s8_mac_load_icon(const char *path, S8MacIcon *out)
 	struct stat st;
 	S8MacInfo info;
 	char side[1100];
-	uint8_t *rsrc = 0;
-	size_t rlen = 0;
 	ssize_t n;
 	int fd, maybe = 0;
 	uint32_t ftype = 0, creator = 0;
@@ -993,25 +1076,29 @@ int s8_mac_load_icon(const char *path, S8MacIcon *out)
 	if (!maybe)
 		return -1;
 
-	/* Try extracting from the file's own resource fork first. */
-	if (!s8_mac_load_forks(path, 0, 0, &rsrc, &rlen, &info) && rsrc) {
-		S8RsrcMap map;
-		int ok = -1;
+	/* Try extracting from the file's own resource fork first (zero-copy). */
+	{
+		S8MacMap rmap;
 
-		if (info.type)
-			ftype = info.type;
-		if (info.creator)
-			creator = info.creator;
-		if (!s8_rsrc_parse(rsrc, rlen, &map)) {
-			ok = s8_mac_extract_icon(&map,
-						 ftype ? ftype
-						       : s8_fourcc('A', 'P', 'P', 'L'),
-						 out);
-			s8_rsrc_free(&map);
+		if (!s8_mac_map_rsrc(path, &rmap, &info) && rmap.rsrc) {
+			S8RsrcMap map;
+			int ok = -1;
+
+			if (info.type)
+				ftype = info.type;
+			if (info.creator)
+				creator = info.creator;
+			if (!s8_rsrc_parse(rmap.rsrc, rmap.rsrc_len, &map)) {
+				ok = s8_mac_extract_icon(&map,
+							 ftype ? ftype
+							       : s8_fourcc('A', 'P', 'P', 'L'),
+							 out);
+				s8_rsrc_free(&map);
+			}
+			s8_mac_unmap(&rmap);
+			if (!ok)
+				return 0;
 		}
-		free(rsrc);
-		if (!ok)
-			return 0;
 	}
 
 	/* For Classic data/document files without their own icon, look up

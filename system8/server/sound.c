@@ -65,10 +65,12 @@
 #define ASC_IRQ_A_FULLEMPTY	0x02
 
 #define ASC_PREFILL		920u	/* > 511, well below 1023 */
-#define ASC_REFILL		400u	/* 511 + 400 = 911 < 1023 */
-#define ASC_PROACTIVE		100u	/* 911 + 100 = 1011 < 1023 (overflow-proof) */
+#define ASC_REFILL_ORIG		512u	/* original ASC: 0..511 + 512 = 512..1023 */
+#define ASC_REFILL_EASC		400u	/* EASC: 511 + 400 = 911 < 1023 */
+#define ASC_PROACTIVE		100u	/* EASC: 911 + 100 = 1011 < 1023 */
 #define ASC_TAIL_SILENCE	1024u	/* flushes full 1 KB FIFO before stop */
 #define ASC_RING_SIZE		16384u	/* ~0.73 s live PCM ring buffer */
+#define ASC_WAV_CACHE_MAX	65536u	/* cache small alert WAVs off slow SCSI */
 
 enum {
 	BE_NONE,
@@ -377,8 +379,60 @@ static uint8_t next_mixed_sample(S8Pcm *clip, size_t *clip_pos, PcmRing *ring,
 	return have_c ? a : b;
 }
 
+/* Enters classic 8-bit unsigned PCM stereo FIFO mode in the hardware-verified
+ * order (ASCTester): preserve bit 0 (ANAPWM) set by the Mac ROM, enter FIFO
+ * mode, then strobe FIFO clear and drain any clear status bits. */
+static void asc_start_fifo(volatile uint8_t *asc, uint8_t asc_ctrl, int vol)
+{
+	asc_reset_chip(asc);
+	asc[ASC_CLOCK] = 0;		/* 22257 Hz native */
+	asc[ASC_CONTROL] = asc_ctrl;	/* stereo, preserving ROM ANAPWM bit */
+	asc[ASC_VOLUME] = asc_vol_reg(vol);
+	asc[ASC_MODE] = 1;
+	asc[ASC_FIFOMODE] = 0x80;
+	asc[ASC_FIFOMODE] = 0x00;
+	(void)asc[ASC_FIFOIRQ];
+}
+
+/* Softens an abrupt DC step at the start of an alert WAV (~1.4 ms ramp). */
+static void pcm_soft_attack(S8Pcm *pcm)
+{
+	size_t i, ramp = 32;
+
+	if (!pcm || !pcm->samples || pcm->count < 2)
+		return;
+	if (pcm->samples[0] >= 120 && pcm->samples[0] <= 136)
+		return;
+	if (ramp > pcm->count)
+		ramp = pcm->count;
+	for (i = 0; i < ramp; i++) {
+		int d = (int)pcm->samples[i] - 128;
+
+		pcm->samples[i] = (uint8_t)(128 + (d * (int)i) / (int)ramp);
+	}
+}
+
+static void asc_ramp_silence_stop(volatile uint8_t *asc, uint8_t last_sample)
+{
+	int i;
+
+	asc[ASC_VOLUME] = 0;
+	if (last_sample != 0x80) {
+		for (i = 1; i <= 32; i++) {
+			int v = (int)last_sample +
+				((128 - (int)last_sample) * i) / 32;
+
+			asc[ASC_FIFO_A] = (uint8_t)v;
+			asc[ASC_FIFO_B] = (uint8_t)v;
+		}
+	}
+	asc[ASC_MODE] = 0;
+	(void)asc[ASC_FIFOIRQ];
+}
+
 static void asc_feed(volatile uint8_t *asc, S8Pcm *clip, size_t *clip_pos,
-		     PcmRing *ring, size_t n, size_t *tail_silence)
+		     PcmRing *ring, size_t n, size_t *tail_silence,
+		     uint8_t *last_sample)
 {
 	size_t i;
 
@@ -388,6 +442,7 @@ static void asc_feed(volatile uint8_t *asc, S8Pcm *clip, size_t *clip_pos,
 
 		asc[ASC_FIFO_A] = s;
 		asc[ASC_FIFO_B] = s;
+		*last_sample = s;
 		if (had)
 			*tail_silence = 0;
 		else
@@ -399,13 +454,21 @@ static void asc_worker_loop(int cmd_fd, volatile uint8_t *asc)
 {
 	PcmRing ring;
 	S8Pcm clip = { 0, 0 };
+	S8Pcm cache_pcm = { 0, 0 };
+	char cache_path[S8_PATH_MAX + 64];
 	size_t clip_pos = 0, tail_silence = 0;
 	int active = 0, cur_vol = S8_SOUND_VOL_DEFAULT, proactive_done = 0;
-	int underflow_probed = 0;
+	int underflow_probed = 0, blind_refills = 0;
+	uint8_t last_sample = 0x80;
+	uint8_t ver = asc[ASC_VERSION];
+	int is_easc = (ver & 0xF0) != 0;
+	/* Preserve bit 0 (ANAPWM) configured by the Mac ROM; select stereo. */
+	uint8_t asc_ctrl = (uint8_t)((asc[ASC_CONTROL] & 0x01u) | 0x02u);
 	uint32_t last_feed = 0, last_half_ms = 0, pcm_wait_start = 0;
 	struct sched_param sp;
 
 	memset(&ring, 0, sizeof(ring));
+	cache_path[0] = 0;
 	memset(&sp, 0, sizeof(sp));
 	sp.sched_priority = 50;
 	if (sched_setscheduler(0, SCHED_FIFO, &sp) < 0) {
@@ -438,12 +501,15 @@ static void asc_worker_loop(int cmd_fd, volatile uint8_t *asc)
 							asc_vol_reg(cur_vol);
 					if (cur_vol == 0) {
 						if (active) {
-							asc[ASC_MODE] = 0;
-							(void)asc[ASC_FIFOIRQ];
+							asc_ramp_silence_stop(
+								asc,
+								last_sample);
+							last_sample = 0x80;
 							active = 0;
 						}
 						tail_silence = 0;
 						pcm_wait_start = 0;
+						blind_refills = 0;
 						s8_pcm_free(&clip);
 						clip_pos = 0;
 						ring_clear(&ring);
@@ -453,9 +519,49 @@ static void asc_worker_loop(int cmd_fd, volatile uint8_t *asc)
 					int ok = -1;
 
 					cur_vol = cmd.volume;
-					if (cmd.u.path[0])
+					if (cmd.u.path[0] &&
+					    !strcmp(cmd.u.path, cache_path) &&
+					    cache_pcm.samples &&
+					    cache_pcm.count > 0) {
+						fresh.samples =
+							malloc(cache_pcm.count);
+						if (fresh.samples) {
+							memcpy(fresh.samples,
+							       cache_pcm.samples,
+							       cache_pcm.count);
+							fresh.count =
+								cache_pcm.count;
+							ok = 0;
+						}
+					} else if (cmd.u.path[0]) {
 						ok = s8_wav_load_file(
 							cmd.u.path, &fresh);
+						if (ok == 0) {
+							pcm_soft_attack(&fresh);
+							if (fresh.count <=
+							    ASC_WAV_CACHE_MAX) {
+								uint8_t *cp = malloc(
+									fresh.count);
+
+								if (cp) {
+									memcpy(cp,
+									       fresh.samples,
+									       fresh.count);
+									s8_pcm_free(
+										&cache_pcm);
+									cache_pcm.samples =
+										cp;
+									cache_pcm.count =
+										fresh.count;
+									snprintf(
+										cache_path,
+										sizeof(cache_path),
+										"%s",
+										cmd.u.path);
+								}
+							}
+						}
+					}
 					if (ok < 0)
 						ok = s8_pcm_fallback_beep(
 							&fresh);
@@ -465,10 +571,39 @@ static void asc_worker_loop(int cmd_fd, volatile uint8_t *asc)
 						clip = fresh;
 						clip_pos = 0;
 						tail_silence = 0;
-						if (active)
-							asc[ASC_VOLUME] =
-								asc_vol_reg(
+						if (active) {
+							/* If slow SCSI disk I/O
+							 * let the FIFO drain
+							 * while loading, prime
+							 * cleanly from scratch. */
+							if ((int32_t)(now_ms() -
+								      last_feed) >=
+							    34) {
+								asc_start_fifo(
+									asc,
+									asc_ctrl,
 									cur_vol);
+								asc_feed(
+									asc,
+									&clip,
+									&clip_pos,
+									&ring,
+									ASC_PREFILL,
+									&tail_silence,
+									&last_sample);
+								last_feed =
+									now_ms();
+								last_half_ms =
+									last_feed;
+								proactive_done = 1;
+								underflow_probed = 0;
+								blind_refills = 0;
+							} else {
+								asc[ASC_VOLUME] =
+									asc_vol_reg(
+										cur_vol);
+							}
+						}
 					} else {
 						s8_pcm_free(&fresh);
 					}
@@ -509,35 +644,92 @@ static void asc_worker_loop(int cmd_fd, volatile uint8_t *asc)
 					want_start = 1;
 			}
 			if (want_start) {
-				asc_reset_chip(asc);
-				asc[ASC_CLOCK] = 0;	/* 22257 Hz native */
-				asc[ASC_CONTROL] = 0x02;/* stereo analog FIFO */
-				asc[ASC_FIFOMODE] = 0x80;
-				asc[ASC_FIFOMODE] = 0x00;
-				asc[ASC_VOLUME] = asc_vol_reg(cur_vol);
-				(void)asc[ASC_FIFOIRQ];
-				asc[ASC_MODE] = 1;
+				asc_start_fifo(asc, asc_ctrl, cur_vol);
 				tail_silence = 0;
 				asc_feed(asc, &clip, &clip_pos, &ring,
-					 ASC_PREFILL, &tail_silence);
+					 ASC_PREFILL, &tail_silence,
+					 &last_sample);
 				last_feed = now_ms();
 				last_half_ms = last_feed;
 				proactive_done = 1;	/* already at 920 */
 				underflow_probed = 0;
+				blind_refills = 0;
 				pcm_wait_start = 0;
 				active = 1;
 			}
+		} else if (!is_easc) {
+			/* Original SE/30 / Mac II ASC (344S0053/344S0063):
+			 * 0x804 bit 0 (A_HALF) latches only on the falling
+			 * edge across 511 and clears on read; bit 1 is never
+			 * set on underrun. Feeding 512 samples guarantees
+			 * crossing back above 512 even from an empty FIFO
+			 * (0..511 + 512 = 512..1023), and a 48 ms timer
+			 * fallback recovers from any missed edge under slow
+			 * SCSI or 16 MHz 68030 load. */
+			uint8_t st = asc[ASC_FIFOIRQ];
+			uint32_t now = now_ms();
+
+			if (st & ASC_IRQ_A_HALF) {
+				size_t want = ((int32_t)(now - last_feed) >= 46)
+						      ? ASC_PREFILL
+						      : ASC_REFILL_ORIG;
+
+				asc_feed(asc, &clip, &clip_pos, &ring, want,
+					 &tail_silence, &last_sample);
+				last_feed = now;
+				last_half_ms = now;
+				blind_refills = 0;
+				if (tail_silence >= ASC_TAIL_SILENCE) {
+					asc[ASC_MODE] = 0;
+					(void)asc[ASC_FIFOIRQ];
+					last_sample = 0x80;
+					active = 0;
+					tail_silence = 0;
+					pcm_wait_start = 0;
+					s8_pcm_free(&clip);
+					clip_pos = 0;
+				}
+			} else if ((int32_t)(now - last_feed) >= 48) {
+				if (++blind_refills >= 6) {
+					asc_ramp_silence_stop(asc, last_sample);
+					last_sample = 0x80;
+					active = 0;
+					tail_silence = 0;
+					pcm_wait_start = 0;
+					blind_refills = 0;
+					s8_pcm_free(&clip);
+					clip_pos = 0;
+					ring_clear(&ring);
+				} else {
+					asc_feed(asc, &clip, &clip_pos, &ring,
+						 ASC_PREFILL, &tail_silence,
+						 &last_sample);
+					last_feed = now;
+					if (tail_silence >= ASC_TAIL_SILENCE) {
+						asc[ASC_MODE] = 0;
+						(void)asc[ASC_FIFOIRQ];
+						last_sample = 0x80;
+						active = 0;
+						tail_silence = 0;
+						pcm_wait_start = 0;
+						blind_refills = 0;
+						s8_pcm_free(&clip);
+						clip_pos = 0;
+					}
+				}
+			}
 		} else {
+			/* Enhanced ASC (Quadra / EASC, version >= 0x10). */
 			uint8_t st = asc[ASC_FIFOIRQ];
 			uint32_t now = now_ms();
 
 			if (st & ASC_IRQ_A_HALF) {
 				size_t want = (st & ASC_IRQ_A_FULLEMPTY)
 						      ? ASC_PREFILL
-						      : ASC_REFILL;
+						      : ASC_REFILL_EASC;
 
 				asc_feed(asc, &clip, &clip_pos, &ring, want,
-					 &tail_silence);
+					 &tail_silence, &last_sample);
 				last_feed = now;
 				last_half_ms = now;
 				proactive_done = 0;
@@ -545,6 +737,7 @@ static void asc_worker_loop(int cmd_fd, volatile uint8_t *asc)
 				if (tail_silence >= ASC_TAIL_SILENCE) {
 					asc[ASC_MODE] = 0;
 					(void)asc[ASC_FIFOIRQ];
+					last_sample = 0x80;
 					active = 0;
 					tail_silence = 0;
 					pcm_wait_start = 0;
@@ -557,13 +750,15 @@ static void asc_worker_loop(int cmd_fd, volatile uint8_t *asc)
 				 * = 1011 < 1023 even at zero drain) keeps FIFO
 				 * headroom > 35 ms under heavy CPU load. */
 				asc_feed(asc, &clip, &clip_pos, &ring,
-					 ASC_PROACTIVE, &tail_silence);
+					 ASC_PROACTIVE, &tail_silence,
+					 &last_sample);
 				last_feed = now;
 				proactive_done = 1;
 				underflow_probed = 0;
 				if (tail_silence >= ASC_TAIL_SILENCE) {
 					asc[ASC_MODE] = 0;
 					(void)asc[ASC_FIFOIRQ];
+					last_sample = 0x80;
 					active = 0;
 					tail_silence = 0;
 					pcm_wait_start = 0;
@@ -578,11 +773,12 @@ static void asc_worker_loop(int cmd_fd, volatile uint8_t *asc)
 				 * re-latches HALF_FULL when cnt == 0 without
 				 * overflowing a stalled FIFO (max 1012 < 1023). */
 				asc_feed(asc, &clip, &clip_pos, &ring, 1,
-					 &tail_silence);
+					 &tail_silence, &last_sample);
 				underflow_probed = 1;
 				if (asc[ASC_FIFOIRQ] & ASC_IRQ_A_HALF) {
 					asc_feed(asc, &clip, &clip_pos, &ring,
-						 ASC_REFILL, &tail_silence);
+						 ASC_REFILL_EASC, &tail_silence,
+						 &last_sample);
 					last_feed = now;
 					last_half_ms = now;
 					proactive_done = 0;
@@ -590,6 +786,7 @@ static void asc_worker_loop(int cmd_fd, volatile uint8_t *asc)
 					if (tail_silence >= ASC_TAIL_SILENCE) {
 						asc[ASC_MODE] = 0;
 						(void)asc[ASC_FIFOIRQ];
+						last_sample = 0x80;
 						active = 0;
 						tail_silence = 0;
 						pcm_wait_start = 0;
@@ -599,8 +796,8 @@ static void asc_worker_loop(int cmd_fd, volatile uint8_t *asc)
 				}
 			} else if ((int32_t)(now - last_half_ms) > 250) {
 				/* Audio backend stalled: stop cleanly. */
-				asc[ASC_MODE] = 0;
-				(void)asc[ASC_FIFOIRQ];
+				asc_ramp_silence_stop(asc, last_sample);
+				last_sample = 0x80;
 				active = 0;
 				tail_silence = 0;
 				pcm_wait_start = 0;
@@ -612,6 +809,7 @@ static void asc_worker_loop(int cmd_fd, volatile uint8_t *asc)
 	}
 
 	s8_pcm_free(&clip);
+	s8_pcm_free(&cache_pcm);
 	asc_reset_chip(asc);
 	munmap((void *)asc, ASC_MAP_SIZE);
 }
@@ -1002,13 +1200,17 @@ void sound_open(const char *spec, const char *fb_spec)
 		asc = open_asc_mmio(phys, &ver);
 		if (asc) {
 			asc_reset_chip(asc);
-			munmap((void *)asc, ASC_MAP_SIZE);
 			asc_phys_addr = phys;
 			backend = BE_ASC;
 			snprintf(backend_desc, sizeof(backend_desc),
 				 "%s@0x%lx",
 				 (ver & 0xF0) ? "easc" : "asc", phys);
 			sound_cfg.hw_available = 1;
+			/* Fork the ASC worker now, before screen_open() and
+			 * any client windows exist, so it never inherits or
+			 * COW-duplicates screen/window mappings on 8 MB Macs. */
+			if (start_worker(asc) < 0)
+				munmap((void *)asc, ASC_MAP_SIZE);
 			return;
 		}
 	}

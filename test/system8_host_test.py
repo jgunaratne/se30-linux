@@ -1642,6 +1642,30 @@ def main() -> int:
       checks.record("the compiler's checks found nothing here either",
                     not found, found[0] if found else "")
 
+  # Safe-to-turn-off shutdown screen renders cleanly on 1-bit SE/30 and 8-bit.
+  with tempfile.TemporaryDirectory(prefix="system8-safeoff-") as tmp:
+    mono_ppm = pathlib.Path(tmp) / "safe-off-mono.ppm"
+    color_ppm = pathlib.Path(tmp) / "safe-off-color.ppm"
+    r1 = subprocess.run([str(bin_dir / "WindowServer"), "-fb", "mem:512x342x1",
+                         "-safe-off", "-shot", str(mono_ppm)],
+                        capture_output=True, text=True, check=False)
+    r2 = subprocess.run([str(bin_dir / "WindowServer"), "-fb", "mem:640x480x8",
+                         "-safe-off", "-shot", str(color_ppm)],
+                        capture_output=True, text=True, check=False)
+    ok_mono = (r1.returncode == 0 and mono_ppm.exists() and
+               mono_ppm.read_bytes().startswith(b"P6\n512 342\n255\n"))
+    ok_color = (r2.returncode == 0 and color_ppm.exists() and
+                color_ppm.read_bytes().startswith(b"P6\n640 480\n255\n"))
+    if ok_mono:
+      mono_rgb = mono_ppm.read_bytes().split(b"\n", 3)[3]
+      ok_mono = (b"\x00\x00\x00" in mono_rgb and b"\xff\xff\xff" in mono_rgb)
+    if ok_color:
+      color_rgb = color_ppm.read_bytes().split(b"\n", 3)[3]
+      ok_color = (b"\xdd\xdd\xdd" in color_rgb and b"\x00\x00\x00" in color_rgb)
+    checks.record("safe-to-turn-off shutdown screen renders on 1-bit SE/30 "
+                  "and 8-bit color", ok_mono and ok_color,
+                  f"mono={r1.returncode} color={r2.returncode}")
+
   elsewhere = other_filesystem()
   if not elsewhere:
     print("(nowhere on this machine for a second disk to be: what the "

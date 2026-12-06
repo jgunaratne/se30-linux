@@ -105,6 +105,20 @@ int s8_mac_is_app(const char *path);
 int s8_mac_load_forks(const char *path, uint8_t **data_out, size_t *dlen_out,
 		      uint8_t **rsrc_out, size_t *rlen_out, S8MacInfo *info);
 
+/* Read-only file-backed mapping of a Macintosh resource fork (0 KB anonymous
+ * RAM; Linux demand-faults only touched pages and can evict them cleanly). */
+typedef struct {
+	const uint8_t *rsrc;	/* start of resource fork inside mapping */
+	size_t rsrc_len;	/* byte length of resource fork */
+	void *map_base;		/* mmap() address, or NULL if unmapped */
+	size_t map_len;		/* mmap() length */
+} S8MacMap;
+
+/* Maps path's resource fork read-only without copying into anonymous RAM.
+ * Release with s8_mac_unmap(). Returns 0 on success, -1 on failure. */
+int s8_mac_map_rsrc(const char *path, S8MacMap *out, S8MacInfo *info);
+void s8_mac_unmap(S8MacMap *map);
+
 /* Parses a raw Macintosh resource fork in memory. The map borrows pointers
  * into raw, which must outlive the map. Returns 0 on success, -1 if invalid. */
 int s8_rsrc_parse(const uint8_t *raw, size_t len, S8RsrcMap *map);

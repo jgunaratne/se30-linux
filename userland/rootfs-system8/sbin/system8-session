@@ -25,9 +25,11 @@ status=$?
 
 case $status in
 10) echo "System 8: shutting down" > /dev/kmsg
+    exec "$system" -poweroff
     poweroff
     sleep 30 ;;
 11) echo "System 8: restarting" > /dev/kmsg
+    exec "$system" -restart
     reboot
     sleep 30 ;;
 0)  ;;

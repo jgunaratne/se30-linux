@@ -163,15 +163,15 @@ typedef struct {
 typedef struct {
 	uint32_t addr;
 	uint32_t size;
-	int used;
-	int mp_idx;		/* -1 for Ptr, >= 0 for Handle */
-	uint8_t state;
-	int is_rsrc;
-	int rsrc_unloaded;
 	uint32_t rsrc_type;
+	char *rsrc_name;	/* heap-allocated only when non-empty */
+	int16_t mp_idx;		/* -1 for Ptr, >= 0 for Handle */
 	int16_t rsrc_id;
-	int rsrc_file;
-	char rsrc_name[64];
+	uint8_t used;
+	uint8_t state;
+	uint8_t is_rsrc;
+	uint8_t rsrc_unloaded;
+	uint8_t rsrc_file;
 } MacBlock;
 
 typedef struct {
@@ -184,6 +184,9 @@ typedef struct {
 	int go_away;
 	int needs_update;
 	uint8_t fg_idx, bg_idx;
+	uint8_t *copybits_shadow;	/* last 1-bpp full-window frame for dirty diff */
+	int shadow_dx, shadow_dy, shadow_w, shadow_h, shadow_rb, shadow_valid;
+	uint8_t shadow_fg, shadow_bg;
 	char title[S8_TITLE_MAX];
 } MacWin;
 
@@ -200,7 +203,7 @@ typedef struct {
 	int16_t id;
 	char title[64];
 	int count;
-	MacMenuItem items[64];
+	MacMenuItem *items;	/* allocated on demand (64 items) */
 } MacMenu;
 
 typedef struct {
@@ -247,7 +250,7 @@ typedef struct {
 	uint32_t win_addr;
 	int item_count;
 	int edit_item;		/* 1-based active editText item, or 0 */
-	MacDlgItem items[MAC_MAX_DLG_ITEMS];
+	MacDlgItem *items;	/* allocated on demand (MAC_MAX_DLG_ITEMS) */
 } MacDialog;
 
 typedef struct {
@@ -257,8 +260,7 @@ typedef struct {
 
 typedef struct {
 	int used;
-	uint8_t *raw;
-	size_t raw_len;
+	S8MacMap file_map;
 	S8RsrcMap map;
 } MacResFile;
 
@@ -267,6 +269,9 @@ typedef struct MacVM {
 	uint8_t *ram;
 	uint32_t ram_size;
 	uint32_t ram_limit;		/* ram_size >= 4 ? ram_size - 4 : 0 */
+	int ram_is_mmap;
+	int ram_mapped;			/* 1 when ram is valid (even at addr 0) */
+	int native_m68k;		/* 1 when executing 68k natively on m68k */
 	uint32_t heap_start;
 	uint32_t heap_end;
 	uint32_t a5_addr;
@@ -276,7 +281,8 @@ typedef struct MacVM {
 	uint32_t cur_port;		/* current guest GrafPtr */
 	uint32_t main_gdev;		/* synthetic 1-bit GDHandle */
 
-	MacBlock blocks[MAC_MAX_BLOCKS];
+	MacBlock *blocks;		/* grows from 256 up to MAC_MAX_BLOCKS */
+	int block_cap;
 	uint8_t mp_used[MAC_MP_COUNT];
 	int16_t mem_err;
 	int16_t res_err;
@@ -362,7 +368,7 @@ void vm_sync_lowmem(MacVM *vm);
 static inline uint32_t vm_ticks_fast(MacVM *vm)
 {
 	if (__builtin_expect(
-		    vm->cached_ticks != 0 &&
+		    !vm->native_m68k && vm->cached_ticks != 0 &&
 			    (uint32_t)(vm->step_count - vm->last_clk_step) <
 				    2048u,
 		    1))
@@ -521,9 +527,14 @@ int vm_set_handle_size(MacVM *vm, uint32_t handle, uint32_t new_size);
 int vm_realloc_handle(MacVM *vm, uint32_t handle, uint32_t new_size);
 void vm_empty_handle(MacVM *vm, uint32_t handle);
 MacBlock *vm_find_handle_block(MacVM *vm, uint32_t handle);
+void vm_block_set_name(MacBlock *b, const char *name);
+void vm_purge_mem(MacVM *vm, uint32_t needed);
+uint32_t vm_compact_mem(MacVM *vm, uint32_t needed);
+void vm_free_ui_tables(MacVM *vm);
 uint32_t vm_free_mem(const MacVM *vm);
 uint32_t vm_max_block(const MacVM *vm);
 void vm_init_lowmem_defaults(MacVM *vm);
+void vm_cache_flush(const MacVM *vm, uint32_t addr, uint32_t len);
 
 /* ---- cpu68k.c ---- */
 void cpu68k_step(MacVM *vm);

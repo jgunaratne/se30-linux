@@ -37,6 +37,7 @@ static S8Region desk_vis;	/* where no window is */
 static int splash;
 static int splash_pct;
 static char splash_msg[64];
+static int shut_mode;
 
 /* What the mouse is in the middle of. */
 enum {
@@ -562,6 +563,77 @@ static void paint_splash(void)
 			       mono ? S8_BLACK : s8_gray(0x55), 0);
 }
 
+#define SHUT_BOX_W	368
+#define SHUT_BOX_H	144
+#define SHUT_INSET	7
+
+static void paint_shutdown(void)
+{
+	const S8Font *font = s8_font_system();
+	const S8Font *small = s8_font_small();
+	int mono = screen_depth < 8 || theme.mono;
+	int bx = (screen.w - SHUT_BOX_W) / 2;
+	int by = (screen.h - SHUT_BOX_H) / 2;
+	int ix = bx + SHUT_INSET;
+	int iy = by + SHUT_INSET;
+	int iw = SHUT_BOX_W - 2 * SHUT_INSET;
+	int ih = SHUT_BOX_H - 2 * SHUT_INSET;
+	const char *title = "It's now safe to turn off this Macintosh.";
+	const char *sub = "All disks have been safely unmounted.";
+
+	if (shut_mode == WM_SHUT_DOWN) {
+		title = "Shutting down\xE2\x80\xA6";
+		sub = "Please wait while disks are saved\xE2\x80\xA6";
+	} else if (shut_mode == WM_SHUT_RESTART) {
+		title = "Restarting\xE2\x80\xA6";
+		sub = "Please wait while disks are saved\xE2\x80\xA6";
+	}
+
+	/* Drop shadow. */
+	s8_fill(&screen, s8_rect(bx + 2, by + SHUT_BOX_H, SHUT_BOX_W, 2),
+		S8_BLACK);
+	s8_fill(&screen, s8_rect(bx + SHUT_BOX_W, by + 2, 2, SHUT_BOX_H),
+		S8_BLACK);
+
+	if (mono) {
+		s8_fill(&screen, s8_rect(bx, by, SHUT_BOX_W, SHUT_BOX_H),
+			S8_WHITE);
+		s8_frame(&screen, s8_rect(bx, by, SHUT_BOX_W, SHUT_BOX_H),
+			 S8_BLACK);
+		s8_frame(&screen, s8_rect(bx + 3, by + 3, SHUT_BOX_W - 6,
+					  SHUT_BOX_H - 6), S8_BLACK);
+		s8_frame(&screen, s8_rect(bx + 4, by + 4, SHUT_BOX_W - 8,
+					  SHUT_BOX_H - 8), S8_BLACK);
+	} else {
+		int hi = s8_gray(0xEE), face = s8_gray(0xDD);
+		int dark = s8_gray(0xAA), shad = s8_gray(0x88);
+
+		s8_frame(&screen, s8_rect(bx, by, SHUT_BOX_W, SHUT_BOX_H),
+			 S8_BLACK);
+		s8_fill(&screen, s8_rect(bx + 1, by + 1, SHUT_BOX_W - 2,
+					 SHUT_BOX_H - 2), face);
+		s8_bevel(&screen, s8_rect(bx + 1, by + 1, SHUT_BOX_W - 2,
+					  SHUT_BOX_H - 2), S8_WHITE, shad);
+		s8_bevel(&screen, s8_rect(bx + 2, by + 2, SHUT_BOX_W - 4,
+					  SHUT_BOX_H - 4), hi, dark);
+		s8_frame(&screen, s8_rect(bx + 6, by + 6, SHUT_BOX_W - 12,
+					  SHUT_BOX_H - 12), S8_BLACK);
+		s8_fill(&screen, s8_rect(ix, iy, iw, ih), S8_WHITE);
+	}
+
+	if (mono)
+		s8_icon_mono(&screen, ix + (iw - s8_icon_finder.w) / 2,
+			     iy + 20, &s8_icon_finder, 0);
+	else
+		s8_icon(&screen, ix + (iw - s8_icon_finder.w) / 2,
+			iy + 20, &s8_icon_finder);
+
+	s8_text_center(&screen, ix, iy + 68 + font->ascent - 1, iw,
+		       font, title, S8_BLACK, 0);
+	s8_text_center(&screen, ix, iy + 96 + small->ascent - 1, iw,
+		       small, sub, mono ? S8_BLACK : s8_gray(0x55), 0);
+}
+
 /* The corners of the screen, rounded off as a Mac's are. */
 static void paint_corners(void)
 {
@@ -587,10 +659,13 @@ void wm_paint(void)
 		S8Rect d = damage.rects[i];
 		S8Rect old;
 
-		if (splash) {
+		if (splash || shut_mode) {
 			old = s8_clip(&screen, d);
 			s8_fill_pattern(&screen, d, &s8_pattern_desk_gray);
-			paint_splash();
+			if (shut_mode)
+				paint_shutdown();
+			else
+				paint_splash();
 			paint_corners();
 			s8_clip(&screen, old);
 			screen_dirty(d);
@@ -654,6 +729,15 @@ void wm_splash_progress(int pct, const char *msg)
 			  by + SPLASH_INSET + SPLASH_BAR_Y - 1,
 			  SPLASH_INNER_W,
 			  SPLASH_MSG_Y + SPLASH_MSG_H - SPLASH_BAR_Y + 2));
+}
+
+void wm_shutdown_screen(int kind)
+{
+	shut_mode = kind;
+	splash = 0;
+	screen_outlines(0, 0);
+	screen_cursor_hide(kind != 0);
+	wm_damage_all();
 }
 
 /* Paints what is damaged and puts it on the screen; and when that is a

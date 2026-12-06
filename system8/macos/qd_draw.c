@@ -389,8 +389,33 @@ void s8_qd_copybits_1bpp(S8Surface *dst, S8Rect dst_r,
 		if (x0 >= x1 || y0 >= y1)
 			return;
 		if ((m & 3) == 0) {
+			static uint32_t lut_hi[256], lut_lo[256];
+			static uint8_t lut_c0, lut_c1;
+			static int lut_init;
 			uint8_t c1 = (m & 4) ? bg : fg;
 			uint8_t c0 = (m & 4) ? fg : bg;
+
+			if (!lut_init || lut_c0 != c0 || lut_c1 != c1) {
+				int i;
+
+				for (i = 0; i < 256; i++) {
+					uint8_t p[8];
+
+					p[0] = (i & 0x80) ? c1 : c0;
+					p[1] = (i & 0x40) ? c1 : c0;
+					p[2] = (i & 0x20) ? c1 : c0;
+					p[3] = (i & 0x10) ? c1 : c0;
+					p[4] = (i & 0x08) ? c1 : c0;
+					p[5] = (i & 0x04) ? c1 : c0;
+					p[6] = (i & 0x02) ? c1 : c0;
+					p[7] = (i & 0x01) ? c1 : c0;
+					memcpy(&lut_hi[i], p, 4);
+					memcpy(&lut_lo[i], p + 4, 4);
+				}
+				lut_c0 = c0;
+				lut_c1 = c1;
+				lut_init = 1;
+			}
 
 			for (y = y0; y < y1; y++) {
 				const uint8_t *srow = src_bits +
@@ -412,14 +437,8 @@ void s8_qd_copybits_1bpp(S8Surface *dst, S8Rect dst_r,
 					while (rem >= 8) {
 						uint8_t b = *sp++;
 
-						dp[0] = (b & 0x80u) ? c1 : c0;
-						dp[1] = (b & 0x40u) ? c1 : c0;
-						dp[2] = (b & 0x20u) ? c1 : c0;
-						dp[3] = (b & 0x10u) ? c1 : c0;
-						dp[4] = (b & 0x08u) ? c1 : c0;
-						dp[5] = (b & 0x04u) ? c1 : c0;
-						dp[6] = (b & 0x02u) ? c1 : c0;
-						dp[7] = (b & 0x01u) ? c1 : c0;
+						memcpy(dp, &lut_hi[b], 4);
+						memcpy(dp + 4, &lut_lo[b], 4);
 						dp += 8;
 						rx += 8;
 						rem -= 8;

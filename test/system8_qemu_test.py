@@ -383,12 +383,18 @@ def color_run(checks: emulators.Checks) -> None:
       s8.choose("Special", "Shut Down")
     except (RuntimeError, TimeoutError):
       pass    # it was on its way down when asked whether it had caught up
+    shut_out = b""
     try:
-      con.wait_for(b"Power down", 30)
+      shut_out = con.wait_for(b"Power down", 30)
       down = True
     except TimeoutError:
       down = False
-    checks.record("Special > Shut Down powers the machine off", down)
+    ro_clean = b"all disks unmounted, root is read-only" in shut_out
+    safe_msg = b"It's now safe to turn off this Macintosh." in shut_out
+    checks.record("Special > Shut Down remounts disks read-only, shows safe "
+                  "power-off screen, and powers the machine off",
+                  down and ro_clean and safe_msg,
+                  f"power_down={down} ro_clean={ro_clean} safe_msg={safe_msg}")
     try:
       qemu.monitor.command("quit")
       qemu._proc.wait(5)

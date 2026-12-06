@@ -445,6 +445,7 @@ static int window_event(S8Window *w, S8Event *ev)
 								 HEIGHT - 56));
 				}
 			}
+			drag_vol = y_to_level(my);
 			dragging_vol = 0;
 			apply_volume(drag_vol, drag_vol > 0);
 			return 1;

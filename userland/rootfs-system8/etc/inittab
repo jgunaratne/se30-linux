@@ -14,4 +14,4 @@
 ttyS0::respawn:/sbin/getty -n -l /sbin/rootshell -L ttyS0 9600 vt100
 
 ::ctrlaltdel:/sbin/reboot
-::shutdown:/bin/umount -a -r
+::shutdown:/sbin/system8-shutdown

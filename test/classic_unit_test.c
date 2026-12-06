@@ -513,6 +513,66 @@ static void test_vm_ticks_monotonic(void)
 	      monotonic && (cur - start) >= 5u && (cur - start) <= 20u);
 }
 
+static void test_low_mem_reclaim_and_mmap(void)
+{
+	MacVM vm;
+	uint32_t h1, h2, h3, h4, p_lock, handles[300];
+	int i, all_ok = 1;
+
+	check("MacVM struct stays compact (< 64 KB) for 8 MB Macs",
+	      sizeof(MacVM) < 64u * 1024u);
+
+	assert(!vm_init(&vm, 256u * 1024u));
+	vm.headless = 1;
+
+	/* Purgeable handles are reclaimed automatically when heap fills up. */
+	h1 = vm_alloc_handle(&vm, 80u * 1024u, 0);
+	h2 = vm_alloc_handle(&vm, 60u * 1024u, 0);
+	assert(h1 && h2);
+	vm_wr8(&vm, vm_handle_deref(&vm, h2), 0x5A);
+	vm.cpu.a[0] = h1;
+	mac_trap(&vm, 0xA049);	/* _HPurge(h1) */
+	h3 = vm_alloc_handle(&vm, 80u * 1024u, 0);
+	check("alloc_handle reclaims HPurge handles under guest memory pressure",
+	      h3 != 0 && vm_handle_deref(&vm, h1) == 0 &&
+	      vm_rd8(&vm, vm_handle_deref(&vm, h2)) == 0x5A);
+
+	/* Compaction coalesces fragmented gaps while keeping locked Ptr fixed. */
+	vm_free_handle(&vm, h1);
+	vm_free_handle(&vm, h2);
+	vm_free_handle(&vm, h3);
+	p_lock = vm_alloc_ptr(&vm, 16u * 1024u, 0);
+	h1 = vm_alloc_handle(&vm, 48u * 1024u, 0);
+	h2 = vm_alloc_handle(&vm, 48u * 1024u, 0);
+	assert(p_lock && h1 && h2);
+	vm_wr32(&vm, vm_handle_deref(&vm, h2), 0xCAFEBABEu);
+	vm_wr32(&vm, p_lock, 0x12345678u);
+	vm_free_handle(&vm, h1);
+	/* Now h2 sits in the middle between two 48 KB gaps; requesting 90 KB
+	 * forces compaction of h2 down next to immovable p_lock. */
+	h4 = vm_alloc_handle(&vm, 90u * 1024u, 0);
+	check("heap compaction coalesces unlocked handles without moving Ptr",
+	      h4 != 0 && vm_rd32(&vm, vm_handle_deref(&vm, h2)) == 0xCAFEBABEu &&
+	      vm_rd32(&vm, p_lock) == 0x12345678u);
+
+	/* Growable block table expands cleanly past initial 256 slots. */
+	vm_free_handle(&vm, h2);
+	vm_free_handle(&vm, h4);
+	vm_free_ptr(&vm, p_lock);
+	for (i = 0; i < 300; i++) {
+		handles[i] = vm_alloc_handle(&vm, 32, 0);
+		if (!handles[i])
+			all_ok = 0;
+	}
+	for (i = 0; i < 300; i++)
+		if (handles[i])
+			vm_free_handle(&vm, handles[i]);
+	check("growable block table handles >256 simultaneous allocations",
+	      all_ok && vm.block_cap >= 300);
+
+	vm_free(&vm);
+}
+
 int main(void)
 {
 	printf("Classic 68k CPU & Mac OS Toolbox unit tests:\n");
@@ -524,6 +584,7 @@ int main(void)
 	test_classic_icon_extraction();
 	test_classic_sound_bridge();
 	test_vm_ticks_monotonic();
+	test_low_mem_reclaim_and_mmap();
 	printf("%d checks passed\n", passed);
 	return 0;
 }

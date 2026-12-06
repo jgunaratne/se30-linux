@@ -324,6 +324,18 @@ void screen_close(void)
 	}
 }
 
+void screen_close_keep(void)
+{
+	if (fb.tty > 0)
+		close(fb.tty);
+	fb.tty = -1;
+	if (fb.fd >= 0) {
+		munmap(fb.map, fb.map_len);
+		close(fb.fd);
+		fb.fd = -1;
+	}
+}
+
 const char *screen_describe(void)
 {
 	static char text[96];
@@ -569,6 +581,22 @@ static void put_row(int y, int x0, int x1, const uint8_t *src)
 			memcpy(&b, src + 4, 4);
 			if (a == b && a == (a << 8 | a >> 24)) {
 				*dst++ = eight[src[0]] ^ flip;
+				continue;
+			}
+			/* Pure black (0xFF) / white (0x00) run (e.g. Classic
+			 * 1-bpp apps): pack 8 pixels without eight[] lookups. */
+			if (!(((a ^ (a >> 1)) | (b ^ (b >> 1))) &
+			      0x7F7F7F7Fu)) {
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+				uint32_t m = (a & 0x80402010u) |
+					     (b & 0x08040201u);
+#else
+				uint32_t m = (a & 0x10204080u) |
+					     (b & 0x01020408u);
+#endif
+				m |= m >> 16;
+				m |= m >> 8;
+				*dst++ = (uint8_t)m ^ flip;
 				continue;
 			}
 			*dst++ = ((eight[src[0]] & 0x80) |

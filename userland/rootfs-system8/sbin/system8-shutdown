@@ -1,0 +1,9 @@
+#!/bin/sh
+# Cleanly stop remaining processes, unmount disks, remount / read-only, and
+# flush SCSI caches before BusyBox init halts or reboots the machine.
+if [ -x "/System Folder/System" ]; then
+    exec "/System Folder/System" -unmount
+fi
+/bin/sync
+/bin/umount -a -r 2>/dev/null || true
+/bin/sync

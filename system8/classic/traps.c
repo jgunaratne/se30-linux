@@ -65,9 +65,135 @@ static S8Surface *cur_surface(MacVM *vm, MacWin **mw_out)
 {
 	MacWin *mw = cur_win(vm);
 
+	if (mw)
+		mw->shadow_valid = 0;
 	if (mw_out)
 		*mw_out = mw;
 	return (mw && mw->s8) ? &mw->s8->surface : 0;
+}
+
+static int rows_equal(const uint8_t *a, const uint8_t *b, int n)
+{
+	int i = 0;
+
+	for (; i + 4 <= n; i += 4) {
+		uint32_t wa, wb;
+
+		memcpy(&wa, a + i, 4);
+		memcpy(&wb, b + i, 4);
+		if (wa != wb)
+			return 0;
+	}
+	for (; i < n; i++)
+		if (a[i] != b[i])
+			return 0;
+	return 1;
+}
+
+/*
+ * Diff a 1-bpp srcCopy offscreen->window blit against the window's shadow
+ * copy of the last 1-bpp frame. Returns 0 if unchanged (skip blit), 1 if
+ * *sr8 and *dr8 were narrowed to the changed bounding box (or initialized on the
+ * first frame), or -1 if this blit is not eligible for shadow tracking.
+ */
+static int copybits_dirty_diff(MacWin *mw, S8Surface *s,
+			       const uint8_t *src_bits, int src_rb,
+			       S8Rect src_bounds, S8Rect *sr8, S8Rect *dr8)
+{
+	int rx0 = sr8->x - src_bounds.x;
+	int ry0 = sr8->y - src_bounds.y;
+	int bx_off, copy_rb, y;
+	size_t need;
+
+	if (sr8->w < 64 || sr8->h < 64 || sr8->w != dr8->w || sr8->h != dr8->h)
+		return -1;
+	if (rx0 < 0 || ry0 < 0 || (rx0 & 7) || (sr8->w & 7))
+		return -1;
+	bx_off = rx0 >> 3;
+	copy_rb = sr8->w >> 3;
+	if (bx_off + copy_rb > src_rb || ry0 + sr8->h > src_bounds.h)
+		return -1;
+	if (dr8->x < s->clip.x || dr8->y < s->clip.y ||
+	    dr8->x + dr8->w > s->clip.x + s->clip.w ||
+	    dr8->y + dr8->h > s->clip.y + s->clip.h)
+		return -1;
+
+	need = (size_t)copy_rb * (size_t)sr8->h;
+	if (!mw->shadow_valid || mw->shadow_dx != dr8->x ||
+	    mw->shadow_dy != dr8->y || mw->shadow_w != sr8->w ||
+	    mw->shadow_h != sr8->h || mw->shadow_rb != copy_rb ||
+	    mw->shadow_fg != mw->fg_idx || mw->shadow_bg != mw->bg_idx) {
+		size_t cur = mw->copybits_shadow
+			? (size_t)mw->shadow_rb * (size_t)mw->shadow_h : 0;
+
+		if (!mw->copybits_shadow || cur != need) {
+			uint8_t *nb = realloc(mw->copybits_shadow, need);
+
+			if (!nb) {
+				mw->shadow_valid = 0;
+				return -1;
+			}
+			mw->copybits_shadow = nb;
+		}
+		for (y = 0; y < sr8->h; y++)
+			memcpy(mw->copybits_shadow + (size_t)y * (size_t)copy_rb,
+			       src_bits + (size_t)(ry0 + y) * (size_t)src_rb +
+				       (size_t)bx_off,
+			       (size_t)copy_rb);
+		mw->shadow_dx = dr8->x;
+		mw->shadow_dy = dr8->y;
+		mw->shadow_w = sr8->w;
+		mw->shadow_h = sr8->h;
+		mw->shadow_rb = copy_rb;
+		mw->shadow_fg = mw->fg_idx;
+		mw->shadow_bg = mw->bg_idx;
+		mw->shadow_valid = 1;
+		return 1;
+	}
+
+	{
+		int min_y = sr8->h, max_y = -1;
+		int min_bx = copy_rb, max_bx = -1;
+
+		for (y = 0; y < sr8->h; y++) {
+			const uint8_t *srow = src_bits +
+				(size_t)(ry0 + y) * (size_t)src_rb +
+				(size_t)bx_off;
+			uint8_t *shrow = mw->copybits_shadow +
+				(size_t)y * (size_t)copy_rb;
+			int bx0, bx1;
+
+			if (rows_equal(srow, shrow, copy_rb))
+				continue;
+			for (bx0 = 0; bx0 < copy_rb && srow[bx0] == shrow[bx0];
+			     bx0++)
+				;
+			for (bx1 = copy_rb - 1;
+			     bx1 > bx0 && srow[bx1] == shrow[bx1]; bx1--)
+				;
+			if (y < min_y)
+				min_y = y;
+			max_y = y;
+			if (bx0 < min_bx)
+				min_bx = bx0;
+			if (bx1 > max_bx)
+				max_bx = bx1;
+			memcpy(shrow + bx0, srow + bx0,
+			       (size_t)(bx1 - bx0 + 1));
+		}
+		if (max_y < 0)
+			return 0;
+		{
+			int dx0 = min_bx * 8;
+			int dw = (max_bx - min_bx + 1) * 8;
+			int dy0 = min_y;
+			int dh = max_y - min_y + 1;
+
+			*sr8 = s8_rect(sr8->x + dx0, sr8->y + dy0, dw, dh);
+			*dr8 = s8_rect(dr8->x + dx0, dr8->y + dy0, dw, dh);
+		}
+		return 1;
+	}
 }
 
 static void apply_clip(MacVM *vm, MacWin *mw, S8Surface *s);
@@ -1109,6 +1235,9 @@ static void destroy_window(MacVM *vm, uint32_t addr, int free_storage)
 		s8_window_free(mw->s8);
 		mw->s8 = 0;
 	}
+	free(mw->copybits_shadow);
+	mw->copybits_shadow = 0;
+	mw->shadow_valid = 0;
 	/* Also detach any DialogRecord linked to this window. */
 	for (i = 0; i < MAC_MAX_DIALOGS; i++) {
 		if (vm->dialogs[i].used &&
@@ -1122,6 +1251,9 @@ static void destroy_window(MacVM *vm, uint32_t addr, int free_storage)
 				if ((base == 8 || base == 16) && h)
 					vm_free_handle(vm, h);
 			}
+			free(vm->dialogs[i].items);
+			vm->dialogs[i].items = 0;
+			vm->dialogs[i].item_count = 0;
 			vm->dialogs[i].used = 0;
 		}
 	}
@@ -1178,14 +1310,22 @@ static uint32_t alloc_menu(MacVM *vm, int16_t id, const char *title)
 
 	for (i = 0; i < MAC_MAX_MENUS; i++) {
 		if (!vm->menus[i].used) {
-			uint32_t h = vm_alloc_handle(vm, 64, 1);
+			MacMenuItem *items = calloc(64, sizeof(*items));
+			uint32_t h;
 
-			if (!h)
+			if (!items)
 				return 0;
+			h = vm_alloc_handle(vm, 64, 1);
+			if (!h) {
+				free(items);
+				return 0;
+			}
+			free(vm->menus[i].items);
 			memset(&vm->menus[i], 0, sizeof(vm->menus[i]));
 			vm->menus[i].used = 1;
 			vm->menus[i].handle = h;
 			vm->menus[i].id = id;
+			vm->menus[i].items = items;
 			snprintf(vm->menus[i].title, sizeof(vm->menus[i].title),
 				 "%s", title ? title : "");
 			vm_wr16(vm, vm_handle_deref(vm, h), (uint16_t)id);
@@ -1399,6 +1539,7 @@ static void draw_one_ctrl(MacVM *vm, MacCtrl *c)
 	mw = win_by_addr(vm, c->win_addr);
 	if (!mw || !mw->s8)
 		return;
+	mw->shadow_valid = 0;
 	sanitize_mac_text(c->title, label, sizeof(label), 1);
 	r = s8_rect(c->left, c->top, c->right - c->left, c->bottom - c->top);
 	state = (c->hilite == 255 ? S8_DISABLED : 0) |
@@ -1536,6 +1677,7 @@ void vm_pump_events(MacVM *vm, int timeout_ms)
 					   (int16_t)mw->s8->h, (int16_t)mw->s8->w);
 				s8_fill(&mw->s8->surface,
 					s8_rect(0, 0, mw->s8->w, mw->s8->h), S8_WHITE);
+				mw->shadow_valid = 0;
 				mw->needs_update = 1;
 			}
 			break;
@@ -1559,8 +1701,10 @@ void vm_pump_events(MacVM *vm, int timeout_ms)
 			int i;
 
 			for (i = 0; i < MAC_MAX_WINDOWS; i++)
-				if (vm->wins[i].used && vm->wins[i].visible)
+				if (vm->wins[i].used && vm->wins[i].visible) {
+					vm->wins[i].shadow_valid = 0;
 					vm->wins[i].needs_update = 1;
+				}
 			break;
 		}
 		case S8_EV_CLASSIC:
@@ -1619,6 +1763,8 @@ static void vm_emit_pcm(MacVM *vm, const uint8_t *pcm, int count)
 
 static void vm_run_vbls_at(MacVM *vm, uint32_t now)
 {
+	uint8_t sound_snap[MAC_SOUNDBUF_BYTES];
+	int snap_sound = 0;
 	int i;
 
 	if (vm->in_vbl || vm->cpu.halted)
@@ -1647,6 +1793,11 @@ static void vm_run_vbls_at(MacVM *vm, uint32_t now)
 		if (fn && fn < vm->ram_size) {
 			Cpu68k saved = vm->cpu;
 
+			if (vm->native_m68k && !snap_sound) {
+				memcpy(sound_snap, vm->ram + MAC_SOUNDBUF,
+				       MAC_SOUNDBUF_BYTES);
+				snap_sound = 1;
+			}
 			vm->cpu.a[0] = ta;
 			vm_push32(vm, MAC_CALLBACK_RET);
 			vm->cpu.pc = fn;
@@ -1657,6 +1808,19 @@ static void vm_run_vbls_at(MacVM *vm, uint32_t now)
 		}
 	}
 	vm->in_vbl = 0;
+
+	/* Native 68k VBL tasks write MAC_SOUNDBUF directly in hardware,
+	 * bypassing vm_wr8/16/32 hooks; detect changes against our snapshot. */
+	if (snap_sound && !vm->sound_wr_seen) {
+		for (i = 0; i < (int)MAC_SOUNDBUF_BYTES; i += 2) {
+			if (vm->ram[MAC_SOUNDBUF + (uint32_t)i] !=
+			    sound_snap[i]) {
+				vm->sound_wr_seen = 1;
+				vm->sound_wr_first = (uint16_t)(i & ~3);
+				break;
+			}
+		}
+	}
 
 	/* Classic 128K/Plus/SE RealSound & direct SoundBase VBL audio:
 	 * 370 unsigned 8-bit PCM samples per 60.15 Hz VBL tick (= 22257 Hz)
@@ -1685,6 +1849,12 @@ static void vm_run_vbls_at(MacVM *vm, uint32_t now)
 			vm->sound_tail_frames--;
 			vm_emit_pcm(vm, pcm, 370);
 		}
+	} else if (snap_sound && vm->sound_tail_frames > 0) {
+		uint8_t silent[370];
+
+		memset(silent, 0x80, sizeof(silent));
+		vm->sound_tail_frames--;
+		vm_emit_pcm(vm, silent, 370);
 	}
 }
 
@@ -1796,6 +1966,7 @@ static void draw_one_dlg_item(MacVM *vm, MacDialog *dlg, int idx)
 	mw = win_by_addr(vm, dlg->win_addr);
 	if (!mw || !mw->s8)
 		return;
+	mw->shadow_valid = 0;
 	s = &mw->s8->surface;
 	r = s8_rect(it->left, it->top, it->right - it->left,
 		    it->bottom - it->top);
@@ -1954,7 +2125,13 @@ static uint32_t create_dialog_from_res(MacVM *vm, int16_t dlg_id,
 	vm_wr16(vm, waddr + DR_ADEFITEM, 1);
 
 	dlg = &vm->dialogs[slot];
+	free(dlg->items);
 	memset(dlg, 0, sizeof(*dlg));
+	dlg->items = calloc(MAC_MAX_DLG_ITEMS, sizeof(*dlg->items));
+	if (!dlg->items) {
+		destroy_window(vm, waddr, !storage);
+		return 0;
+	}
 	dlg->used = 1;
 	dlg->win_addr = waddr;
 
@@ -2371,7 +2548,7 @@ static void exec_os_trap(MacVM *vm, uint16_t op)
 		int i;
 
 		c->a[0] = 0;
-		for (i = 0; i < MAC_MAX_BLOCKS; i++) {
+		for (i = 0; i < vm->block_cap; i++) {
 			if (vm->blocks[i].used && vm->blocks[i].mp_idx >= 0 &&
 			    vm->blocks[i].addr == p) {
 				c->a[0] = MAC_MP_BASE +
@@ -2441,7 +2618,8 @@ static void exec_os_trap(MacVM *vm, uint16_t op)
 		if (now != vm->last_vbl_tick)
 			vm_run_vbls_at(vm, now);
 		if (now != vm->last_pump_tick ||
-		    (uint32_t)(vm->step_count - vm->last_osev_step) >= 512u)
+		    (!vm->native_m68k &&
+		     (uint32_t)(vm->step_count - vm->last_osev_step) >= 512u))
 			vm_pump_events(vm, 0);
 		for (idx = vm->ev_head; idx != vm->ev_tail;
 		     idx = (idx + 1) % MAC_EVQ_SIZE) {
@@ -2451,8 +2629,12 @@ static void exec_os_trap(MacVM *vm, uint16_t op)
 			}
 		}
 		if (found < 0 && !vm->headless) {
-			if ((uint32_t)(vm->step_count - vm->last_osev_step) <
-			    512u) {
+			int rapid = vm->native_m68k
+				? (now == vm->last_osev_step)
+				: ((uint32_t)(vm->step_count -
+					      vm->last_osev_step) < 512u);
+
+			if (rapid) {
 				if (++vm->osev_spins >= 8) {
 					vm->osev_spins = 0;
 					vm_pump_events(vm, 8);
@@ -2472,7 +2654,7 @@ static void exec_os_trap(MacVM *vm, uint16_t op)
 		} else {
 			vm->osev_spins = 0;
 		}
-		vm->last_osev_step = vm->step_count;
+		vm->last_osev_step = vm->native_m68k ? now : vm->step_count;
 		if (found >= 0) {
 			me = vm->evq[found];
 			if (num == 0x31) {
@@ -2541,9 +2723,14 @@ static void exec_os_trap(MacVM *vm, uint16_t op)
 	case 0x2C: /* _InitApplZone */
 	case 0x2D: /* _SetApplLimit */
 	case 0x63: /* _MaxApplZone */
+		c->d[0] = 0;
+		return;
 	case 0x4C: /* _CompactMem */
+		c->d[0] = vm_compact_mem(vm, c->d[0]);
+		return;
 	case 0x4D: /* _PurgeMem */
-		c->d[0] = (num == 0x4C) ? vm_max_block(vm) : 0;
+		vm_purge_mem(vm, c->d[0]);
+		c->d[0] = 0;
 		return;
 	case 0x61: /* _MaxBlock */
 		c->d[0] = vm_max_block(vm);
@@ -2560,8 +2747,10 @@ static void exec_os_trap(MacVM *vm, uint16_t op)
 		uint32_t dst = vm_norm_addr(vm, c->a[1]);
 		uint32_t len = c->d[0];
 
-		if (len && src + len <= vm->ram_size && dst + len <= vm->ram_size)
+		if (len && src + len <= vm->ram_size && dst + len <= vm->ram_size) {
 			memmove(vm->ram + dst, vm->ram + src, len);
+			vm_cache_flush(vm, dst, len);
+		}
 		c->d[0] = 0;
 		return;
 	}
@@ -3877,15 +4066,38 @@ void mac_trap(MacVM *vm, uint16_t op)
 				mw = cur_win(vm);
 			s = (mw && mw->s8) ? &mw->s8->surface : 0;
 			if (s && mw) {
+				S8Rect src_bounds = s8_rect(sbm.bl, sbm.bt,
+							    sbm.br - sbm.bl,
+							    sbm.bb - sbm.bt);
+				int has_front_mirror =
+					(fmw && fmw != mw && fmw->visible &&
+					 fmw->s8);
+				int diff_rc = -1;
+
 				apply_clip(vm, mw, s);
 				if (use_mask)
 					s8_clip(s, s8_rect_intersect(s->clip,
 								     mask_rect));
+				if (!use_mask && !has_front_mirror &&
+				    (mode & 7) == srcCopy) {
+					diff_rc = copybits_dirty_diff(
+						mw, s, vm->ram + sbm.base,
+						sbm.rb, src_bounds, &sr8, &dr8);
+					if (diff_rc == 0) {
+						uint32_t t = vm_ticks_fast(vm);
+
+						s8_unclip(s);
+						if (t != vm->last_blit_tick) {
+							vm->last_blit_tick = t;
+							s8_update();
+						}
+						break;
+					}
+				}
+				if (diff_rc < 0)
+					mw->shadow_valid = 0;
 				s8_qd_copybits_1bpp(s, dr8, vm->ram + sbm.base,
-						    sbm.rb,
-						    s8_rect(sbm.bl, sbm.bt,
-							    sbm.br - sbm.bl,
-							    sbm.bb - sbm.bt),
+						    sbm.rb, src_bounds,
 						    sr8, mode, mw->fg_idx,
 						    mw->bg_idx);
 				s8_unclip(s);
@@ -3893,12 +4105,13 @@ void mac_trap(MacVM *vm, uint16_t op)
 				/* On Classic Mac all windows share one screen;
 				 * if a front dialog sits over mw, mirror the
 				 * blit into its surface at matching screen coords. */
-				if (fmw && fmw != mw && fmw->visible && fmw->s8) {
+				if (has_front_mirror) {
 					int dx = mw->s8->x - fmw->s8->x;
 					int dy = mw->s8->y - fmw->s8->y;
 					S8Rect fdr = s8_rect_offset(dr8, dx, dy);
 					S8Surface *fs = &fmw->s8->surface;
 
+					fmw->shadow_valid = 0;
 					apply_clip(vm, fmw, fs);
 					if (use_mask)
 						s8_clip(fs, s8_rect_intersect(
@@ -3906,10 +4119,7 @@ void mac_trap(MacVM *vm, uint16_t op)
 							s8_rect_offset(mask_rect, dx, dy)));
 					s8_qd_copybits_1bpp(fs, fdr,
 							    vm->ram + sbm.base,
-							    sbm.rb,
-							    s8_rect(sbm.bl, sbm.bt,
-								    sbm.br - sbm.bl,
-								    sbm.bb - sbm.bt),
+							    sbm.rb, src_bounds,
 							    sr8, mode,
 							    fmw->fg_idx, fmw->bg_idx);
 					s8_unclip(fs);
@@ -4455,6 +4665,9 @@ void mac_trap(MacVM *vm, uint16_t op)
 
 		if (m) {
 			vm_free_handle(vm, m->handle);
+			free(m->items);
+			m->items = 0;
+			m->count = 0;
 			m->used = 0;
 		}
 		break;

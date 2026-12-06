@@ -1,11 +1,13 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /* Classic Mac OS Resource Manager and Segment Loader (CODE 0 + _LoadSeg). */
+#define _GNU_SOURCE
 #include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <unistd.h>
+#include <sys/mman.h>
 
 #include "classic.h"
 
@@ -63,34 +65,34 @@ int vm_resolve_path(const MacVM *vm, const char *mac_name, char *out,
 
 int vm_open_res_file(MacVM *vm, const char *path)
 {
-	uint8_t *rsrc = 0;
-	size_t rlen = 0;
+	S8MacMap rmap;
 	char resolved[S8_PATH_MAX];
 	const char *use_path = path;
 	int i;
 
+	memset(&rmap, 0, sizeof(rmap));
 	if (!vm_resolve_path(vm, path, resolved, sizeof(resolved)))
 		use_path = resolved;
-	if (s8_mac_load_forks(use_path, 0, 0, &rsrc, &rlen, 0) || !rsrc) {
+	if (s8_mac_map_rsrc(use_path, &rmap, 0) || !rmap.rsrc) {
 		vm->res_err = fnfErr;
 		return -1;
 	}
 	for (i = 1; i < MAC_MAX_RESFILES; i++) {
 		if (!vm->res_files[i].used) {
-			if (s8_rsrc_parse(rsrc, rlen, &vm->res_files[i].map)) {
-				free(rsrc);
+			if (s8_rsrc_parse(rmap.rsrc, rmap.rsrc_len,
+					  &vm->res_files[i].map)) {
+				s8_mac_unmap(&rmap);
 				vm->res_err = resFNotFound;
 				return -1;
 			}
 			vm->res_files[i].used = 1;
-			vm->res_files[i].raw = rsrc;
-			vm->res_files[i].raw_len = rlen;
+			vm->res_files[i].file_map = rmap;
 			vm->cur_res_file = i;
 			vm->res_err = noErr;
 			return i;
 		}
 	}
-	free(rsrc);
+	s8_mac_unmap(&rmap);
 	vm->res_err = resFNotFound;
 	return -1;
 }
@@ -102,13 +104,13 @@ void vm_close_res_file(MacVM *vm, int refnum)
 	if (refnum < 1 || refnum >= MAC_MAX_RESFILES ||
 	    !vm->res_files[refnum].used)
 		return;
-	for (i = 0; i < MAC_MAX_BLOCKS; i++) {
+	for (i = 0; i < vm->block_cap; i++) {
 		if (vm->blocks[i].used && vm->blocks[i].is_rsrc &&
-		    vm->blocks[i].rsrc_file == refnum)
+		    vm->blocks[i].rsrc_file == (uint8_t)refnum)
 			vm->blocks[i].is_rsrc = 0;
 	}
 	s8_rsrc_free(&vm->res_files[refnum].map);
-	free(vm->res_files[refnum].raw);
+	s8_mac_unmap(&vm->res_files[refnum].file_map);
 	memset(&vm->res_files[refnum], 0, sizeof(vm->res_files[refnum]));
 	if (vm->cur_res_file == refnum) {
 		vm->cur_res_file = 0;
@@ -132,10 +134,10 @@ static uint32_t load_rsrc_handle(MacVM *vm, int refnum, const S8Rsrc *r)
 		return 0;
 	}
 	/* Return existing resource handle if already tracked in guest heap. */
-	for (i = 0; i < MAC_MAX_BLOCKS; i++) {
+	for (i = 0; i < vm->block_cap; i++) {
 		b = &vm->blocks[i];
 		if (b->used && b->mp_idx >= 0 && b->is_rsrc &&
-		    b->rsrc_file == refnum && b->rsrc_type == r->type &&
+		    b->rsrc_file == (uint8_t)refnum && b->rsrc_type == r->type &&
 		    b->rsrc_id == r->id) {
 			h = MAC_MP_BASE + (uint32_t)b->mp_idx * 4u;
 			if ((b->rsrc_unloaded || !b->addr) && vm->res_load) {
@@ -144,8 +146,10 @@ static uint32_t load_rsrc_handle(MacVM *vm, int refnum, const S8Rsrc *r)
 					return 0;
 				}
 				addr = vm_handle_deref(vm, h);
-				if (r->size)
+				if (r->size) {
 					vm_write_bytes(vm, addr, r->data, r->size);
+					vm_cache_flush(vm, addr, r->size);
+				}
 				b->rsrc_unloaded = 0;
 			}
 			vm->res_err = noErr;
@@ -165,8 +169,10 @@ static uint32_t load_rsrc_handle(MacVM *vm, int refnum, const S8Rsrc *r)
 			b->rsrc_unloaded = 1;
 			b->rsrc_type = r->type;
 			b->rsrc_id = r->id;
-			b->rsrc_file = refnum;
-			snprintf(b->rsrc_name, sizeof(b->rsrc_name), "%s", r->name);
+			b->rsrc_file = (uint8_t)refnum;
+			if (r->attrs & 0x20u)
+				b->state |= 0x40u;	/* resPurgeable */
+			vm_block_set_name(b, r->name);
 		}
 		vm->res_err = noErr;
 		return h;
@@ -177,16 +183,20 @@ static uint32_t load_rsrc_handle(MacVM *vm, int refnum, const S8Rsrc *r)
 		return 0;
 	}
 	addr = vm_handle_deref(vm, h);
-	if (r->size)
+	if (r->size) {
 		vm_write_bytes(vm, addr, r->data, r->size);
+		vm_cache_flush(vm, addr, r->size);
+	}
 	b = vm_find_handle_block(vm, h);
 	if (b) {
 		b->is_rsrc = 1;
 		b->rsrc_unloaded = 0;
 		b->rsrc_type = r->type;
 		b->rsrc_id = r->id;
-		b->rsrc_file = refnum;
-		snprintf(b->rsrc_name, sizeof(b->rsrc_name), "%s", r->name);
+		b->rsrc_file = (uint8_t)refnum;
+		if (r->attrs & 0x20u)
+			b->state |= 0x40u;	/* resPurgeable */
+		vm_block_set_name(b, r->name);
 	}
 	vm->res_err = noErr;
 	return h;
@@ -197,16 +207,16 @@ static uint32_t find_added_rsrc(MacVM *vm, uint32_t type, int16_t id,
 {
 	int i;
 
-	for (i = 0; i < MAC_MAX_BLOCKS; i++) {
+	for (i = 0; i < vm->block_cap; i++) {
 		MacBlock *b = &vm->blocks[i];
 
 		if (!b->used || b->mp_idx < 0 || !b->is_rsrc ||
 		    b->rsrc_type != type)
 			continue;
-		if (one_only && b->rsrc_file != vm->cur_res_file)
+		if (one_only && b->rsrc_file != (uint8_t)vm->cur_res_file)
 			continue;
 		if (name) {
-			if (!strcasecmp(b->rsrc_name, name))
+			if (b->rsrc_name && !strcasecmp(b->rsrc_name, name))
 				return MAC_MP_BASE + (uint32_t)b->mp_idx * 4u;
 		} else if (b->rsrc_id == id) {
 			return MAC_MP_BASE + (uint32_t)b->mp_idx * 4u;
@@ -380,8 +390,12 @@ void vm_load_resource(MacVM *vm, uint32_t handle)
 		vm->res_err = memFullErr;
 		return;
 	}
-	if (r->size)
-		vm_write_bytes(vm, vm_handle_deref(vm, handle), r->data, r->size);
+	if (r->size) {
+		uint32_t addr = vm_handle_deref(vm, handle);
+
+		vm_write_bytes(vm, addr, r->data, r->size);
+		vm_cache_flush(vm, addr, r->size);
+	}
 	b->rsrc_unloaded = 0;
 	vm->res_err = noErr;
 }
@@ -412,8 +426,8 @@ void vm_add_resource(MacVM *vm, uint32_t handle, uint32_t type, int16_t id,
 	b->rsrc_unloaded = 0;
 	b->rsrc_type = type;
 	b->rsrc_id = id;
-	b->rsrc_file = vm->cur_res_file ? vm->cur_res_file : 1;
-	snprintf(b->rsrc_name, sizeof(b->rsrc_name), "%s", name ? name : "");
+	b->rsrc_file = (uint8_t)(vm->cur_res_file ? vm->cur_res_file : 1);
+	vm_block_set_name(b, name);
 	vm->res_err = noErr;
 }
 
@@ -493,27 +507,29 @@ uint32_t vm_load_seg(MacVM *vm, int16_t seg_id)
 			vm_wr32(vm, entry + 4, target);
 		}
 	}
+	vm_cache_flush(vm, seg_base, r->size);
+	if (vm->jt_size)
+		vm_cache_flush(vm, jt_base, vm->jt_size);
 	return seg_base;
 }
 
 int vm_open_app(MacVM *vm, const char *path)
 {
-	uint8_t *rsrc = 0;
-	size_t rlen = 0;
+	S8MacMap rmap;
 	const S8Rsrc *code0;
 	uint32_t above_a5, below_a5, jt_size, jt_offset;
 	uint32_t a5_base, stack_top;
 	const char *slash, *base_name;
 
-	if (s8_mac_load_forks(path, 0, 0, &rsrc, &rlen, &vm->info) || !rsrc)
+	memset(&rmap, 0, sizeof(rmap));
+	if (s8_mac_map_rsrc(path, &rmap, &vm->info) || !rmap.rsrc)
 		return -1;
-	if (s8_rsrc_parse(rsrc, rlen, &vm->res_files[1].map)) {
-		free(rsrc);
+	if (s8_rsrc_parse(rmap.rsrc, rmap.rsrc_len, &vm->res_files[1].map)) {
+		s8_mac_unmap(&rmap);
 		return -1;
 	}
 	vm->res_files[1].used = 1;
-	vm->res_files[1].raw = rsrc;
-	vm->res_files[1].raw_len = rlen;
+	vm->res_files[1].file_map = rmap;
 	vm->cur_res_file = 1;
 	vm_wr16(vm, LM_CURAPREFNUM, 1);
 
@@ -569,9 +585,11 @@ int vm_open_app(MacVM *vm, const char *path)
 	vm->jt_size = jt_size;
 
 	/* Copy Jump Table to A5 + jt_offset. */
-	if (jt_size)
+	if (jt_size) {
 		vm_write_bytes(vm, a5_base + jt_offset, code0->data + 16,
 			       jt_size);
+		vm_cache_flush(vm, a5_base + jt_offset, jt_size);
+	}
 
 	vm->cpu.a[5] = a5_base;
 	vm->cpu.a[7] = stack_top;
@@ -588,10 +606,18 @@ int vm_launch(MacVM *vm, const char *mac_name)
 	uint8_t appl_scratch[12];
 	uint8_t *ram = vm->ram;
 	uint32_t ram_size = vm->ram_size;
+	int ram_is_mmap = vm->ram_is_mmap;
+	int ram_mapped = vm->ram_mapped;
+	int native_m68k = vm->native_m68k;
+	MacBlock *blocks = vm->blocks;
+	int block_cap = vm->block_cap;
 	uint16_t sys_ver = vm->sys_ver;
 	int headless = vm->headless;
 	int16_t mx = vm->mouse_gx, my = vm->mouse_gy;
 	uint32_t seed = vm->rand_seed;
+	uint8_t sound_vol = vm->sound_vol;
+	void (*sound_cb)(const uint8_t *, int, void *) = vm->sound_cb;
+	void *sound_cb_user = vm->sound_cb_user;
 	int i;
 
 	if (vm_resolve_path(vm, mac_name, target, sizeof(target)))
@@ -599,6 +625,7 @@ int vm_launch(MacVM *vm, const char *mac_name)
 	vm_read_bytes(vm, LM_APPLSCRATCH, appl_scratch, sizeof(appl_scratch));
 
 	vm_close_all_windows(vm);
+	vm_free_ui_tables(vm);
 	for (i = 1; i < MAC_MAX_RESFILES; i++)
 		if (vm->res_files[i].used)
 			vm_close_res_file(vm, i);
@@ -608,11 +635,23 @@ int vm_launch(MacVM *vm, const char *mac_name)
 			vm->open_fds[i] = 0;
 		}
 	}
+	for (i = 0; i < block_cap; i++)
+		free(blocks[i].rsrc_name);
+	memset(blocks, 0, (size_t)block_cap * sizeof(*blocks));
 
 	memset(vm, 0, sizeof(*vm));
-	memset(ram, 0, ram_size);
+	/* Release untouched guest RAM pages back to Linux instead of dirtying
+	 * the entire ram_size with memset (critical on 8 MB Macs). */
+	if (!ram_is_mmap || madvise(ram, ram_size, MADV_DONTNEED) != 0)
+		memset(ram, 0, ram_size);
 	vm->ram = ram;
 	vm->ram_size = ram_size;
+	vm->ram_limit = ram_size >= 4u ? ram_size - 4u : 0;
+	vm->ram_is_mmap = ram_is_mmap;
+	vm->ram_mapped = ram_mapped;
+	vm->native_m68k = native_m68k;
+	vm->blocks = blocks;
+	vm->block_cap = block_cap;
 	vm->heap_start = MAC_HEAP_BASE;
 	vm->heap_end = ram_size - 0x10000u;
 	vm->sys_ver = sys_ver;
@@ -620,7 +659,11 @@ int vm_launch(MacVM *vm, const char *mac_name)
 	vm->mouse_gx = mx;
 	vm->mouse_gy = my;
 	vm->rand_seed = seed;
+	vm->sound_vol = sound_vol;
+	vm->sound_cb = sound_cb;
+	vm->sound_cb_user = sound_cb_user;
 	vm_init_lowmem_defaults(vm);
+	vm_cache_flush(vm, 0, ram_size);
 	vm_write_bytes(vm, LM_APPLSCRATCH, appl_scratch, sizeof(appl_scratch));
 
 	return vm_open_app(vm, target);

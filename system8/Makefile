@@ -20,6 +20,8 @@ CFLAGS := -O2 -std=gnu11 -Wall -Wextra -Wno-unused-parameter \
 LDFLAGS := -Wl,--gc-sections
 ifneq ($(CROSS),)
 # One file per program, with nothing to find at run time.
+# Native Classic execution maps guest RAM at address 0 on m68k.
+CFLAGS += -fno-delete-null-pointer-checks
 LDFLAGS += -static
 else
 CFLAGS += -g

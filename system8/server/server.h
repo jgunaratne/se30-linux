@@ -129,6 +129,7 @@ extern int screen_depth;		/* bits per pixel of the real one */
 
 int screen_open(const char *spec);	/* "fbdev", "mem:WxHxD[:STRIDE]" */
 void screen_close(void);
+void screen_close_keep(void);		/* detach without clearing or leaving KD_GRAPHICS */
 void screen_palette(void);		/* (re)load the colors */
 void screen_dirty(S8Rect r);		/* this part of screen has changed */
 void screen_flush(void);		/* show what has changed */
@@ -193,6 +194,13 @@ int wm_next_tick(uint32_t now);		/* ms until it wants calling, or -1 */
 void wm_flush_motion(void);		/* send the latest pointer position */
 void wm_splash(int on);
 void wm_splash_progress(int pct, const char *msg);
+enum {
+	WM_SHUT_NONE = 0,
+	WM_SHUT_DOWN = 1,
+	WM_SHUT_RESTART = 2,
+	WM_SHUT_SAFE_OFF = 3,
+};
+void wm_shutdown_screen(int kind);
 void wm_look(int look, int accent, int pattern);
 void wm_menu_took_mouse(void);
 void wm_cursor_changed(void);
@@ -237,5 +245,16 @@ int control_fds(int *fds, int max);
 void control_ready(int fd);
 void control_tick(uint32_t now);
 int control_next_tick(uint32_t now);
+
+/* ---- shutdown.c ---- */
+enum {
+	SHUT_MODE_NONE = 0,
+	SHUT_MODE_POWEROFF = 1,
+	SHUT_MODE_RESTART = 2,
+	SHUT_MODE_UNMOUNT = 3,
+	SHUT_MODE_SAFE_OFF = 4,
+	SHUT_MODE_SHUTTING_DOWN = 5,
+};
+int shutdown_run(int mode, const char *fb_spec, const char *shot_path);
 
 #endif

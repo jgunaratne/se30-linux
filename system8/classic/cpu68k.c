@@ -7,8 +7,15 @@
  * directly to mac_trap(). All shifts and arithmetic avoid signed overflow
  * so host sanitizer builds (ASan/UBSan) run cleanly.
  */
+#define _GNU_SOURCE
 #include <stdio.h>
 #include <string.h>
+#ifdef __m68k__
+#include <setjmp.h>
+#include <signal.h>
+#include <sys/time.h>
+#include <ucontext.h>
+#endif
 
 #include "classic.h"
 
@@ -1380,24 +1387,295 @@ void cpu68k_step(MacVM *vm)
 		cpu68k_step_inline(vm);
 }
 
+#ifdef __m68k__
+/*
+ * Native 68020/68030/68040 direct execution engine for Linux/m68k.
+ *
+ * When guest RAM is mapped at virtual address 0x00000000 (vm->native_m68k),
+ * guest 68k CODE segments execute directly on the host CPU at full hardware
+ * speed. Line-A traps (0xA000..0xAFFF) and privileged 68000 instructions
+ * (such as MOVE SR,<ea>) raise SIGILL, 24-bit/MMIO accesses raise SIGSEGV,
+ * and a 60 Hz ITIMER_REAL SIGALRM preempts tight guest loops so VBL tasks,
+ * Low-Memory Globals (LM_TICKS), and WindowServer events stay responsive.
+ */
+_Static_assert(offsetof(Cpu68k, d) == 0, "Cpu68k.d offset mismatch");
+_Static_assert(offsetof(Cpu68k, a) == 32, "Cpu68k.a offset mismatch");
+_Static_assert(offsetof(Cpu68k, pc) == 64, "Cpu68k.pc offset mismatch");
+_Static_assert(offsetof(Cpu68k, sr) == 68, "Cpu68k.sr offset mismatch");
+
+static uint8_t native_altstack[16384];
+static int native_sigs_ready;
+static volatile sig_atomic_t in_native_guest;
+static volatile sig_atomic_t native_alarm_hit;
+static volatile sig_atomic_t native_trap_sig;
+static MacVM *volatile native_vm;
+static sigjmp_buf *volatile native_jmp_cur;
+static int native_depth;
+
+static void __attribute__((noreturn, noinline))
+m68k_enter_guest(const Cpu68k *c)
+{
+	__asm__ volatile(
+		"moveal %0, %%a0\n\t"
+		"moveal 60(%%a0), %%sp\n\t"
+		"movel 64(%%a0), -(%%sp)\n\t"
+		"movew 68(%%a0), %%d0\n\t"
+		"andiw #0x001F, %%d0\n\t"
+		"movew %%d0, -(%%sp)\n\t"
+		"moveml (%%a0), %%d0-%%d7\n\t"
+		"moveml 36(%%a0), %%a1-%%a6\n\t"
+		"moveal 32(%%a0), %%a0\n\t"
+		"rtr\n\t"
+		:
+		: "a"(c)
+		: "memory");
+	__builtin_unreachable();
+}
+
+static void native_sig_handler(int sig, siginfo_t *si, void *uctx)
+{
+	ucontext_t *uc = (ucontext_t *)uctx;
+	uint32_t pc = (uint32_t)uc->uc_mcontext.gregs[R_PC];
+	MacVM *vm = native_vm;
+
+	(void)si;
+	if (!in_native_guest || !vm || !native_jmp_cur) {
+		if (sig == SIGALRM) {
+			native_alarm_hit = 1;
+			return;
+		}
+		signal(sig, SIG_DFL);
+		raise(sig);
+		return;
+	}
+	if (pc >= vm->ram_size) {
+		if (sig == SIGALRM) {
+			/* Timer fired in host entry stub before rtr. */
+			native_alarm_hit = 1;
+			return;
+		}
+		if (pc >= 0x80000000u) {
+			/* Genuine host crash inside m68k_enter_guest. */
+			signal(sig, SIG_DFL);
+			raise(sig);
+			return;
+		}
+	}
+	{
+		Cpu68k *c = &vm->cpu;
+		int i;
+
+		for (i = 0; i < 8; i++) {
+			c->d[i] = (uint32_t)uc->uc_mcontext.gregs[R_D0 + i];
+			c->a[i] = (uint32_t)uc->uc_mcontext.gregs[R_A0 + i];
+		}
+		c->pc = pc;
+		c->sr = (uint16_t)((uint32_t)uc->uc_mcontext.gregs[R_PS] &
+				   SR_CCR_MASK);
+	}
+	native_trap_sig = sig;
+	in_native_guest = 0;
+	siglongjmp(*native_jmp_cur, 1);
+}
+
+static int native_install_sigs(void)
+{
+	stack_t ss;
+	struct sigaction sa;
+	static const int sigs[] = { SIGILL, SIGSEGV, SIGBUS, SIGFPE, SIGALRM };
+	size_t i;
+
+	if (native_sigs_ready)
+		return 0;
+	ss.ss_sp = native_altstack;
+	ss.ss_size = sizeof(native_altstack);
+	ss.ss_flags = 0;
+	if (sigaltstack(&ss, 0) != 0)
+		return -1;
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_sigaction = native_sig_handler;
+	sigemptyset(&sa.sa_mask);
+	sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER | SA_RESTART;
+	for (i = 0; i < sizeof(sigs) / sizeof(sigs[0]); i++) {
+		if (sigaction(sigs[i], &sa, 0) != 0)
+			return -1;
+	}
+	native_sigs_ready = 1;
+	return 0;
+}
+
+static int native_run_loop(MacVM *vm, uint32_t stop_pc, int use_stop,
+			   int max_exits)
+{
+	sigjmp_buf jb;
+	sigjmp_buf *saved_jmp = native_jmp_cur;
+	MacVM *saved_vm = native_vm;
+	volatile int exits = 0;
+	volatile int cb_alarms = 0;
+	int armed_timer = 0;
+	Cpu68k *c = &vm->cpu;
+
+	if (native_install_sigs() != 0) {
+		vm->native_m68k = 0;
+		return -1;
+	}
+
+	if (native_depth == 0) {
+		struct itimerval it;
+
+		native_alarm_hit = 0;
+		it.it_interval.tv_sec = 0;
+		it.it_interval.tv_usec = 16667;
+		it.it_value.tv_sec = 0;
+		it.it_value.tv_usec = 16667;
+		if (setitimer(ITIMER_REAL, &it, 0) == 0)
+			armed_timer = 1;
+	}
+	native_depth++;
+	native_vm = vm;
+	native_jmp_cur = &jb;
+
+	while (!c->halted && exits < max_exits) {
+		if (use_stop && c->pc == stop_pc)
+			break;
+		if (!use_stop && native_alarm_hit)
+			break;
+
+		if (c->pc >= vm->ram_size - 1u || (c->pc & 1u)) {
+			fault(vm, c->pc, 0, "PC out of range");
+			break;
+		}
+
+		/* Pre-dispatch Line-A traps without a kernel SIGILL round-trip. */
+		{
+			uint16_t op = s8_be16(vm->ram + c->pc);
+
+			if ((op & 0xF000u) == 0xA000u) {
+				c->pc += 2u;
+				vm->step_count++;
+				exits++;
+				mac_trap(vm, op);
+				continue;
+			}
+		}
+
+		if (c->a[7] < 0x1000u || c->a[7] > vm->ram_size ||
+		    (c->a[7] & 1u)) {
+			cpu68k_step_inline(vm);
+			exits++;
+			continue;
+		}
+
+		if (sigsetjmp(jb, 0) == 0) {
+			in_native_guest = 1;
+			m68k_enter_guest(c);
+		}
+		in_native_guest = 0;
+		exits++;
+
+		if (native_trap_sig == SIGALRM) {
+			if (use_stop) {
+				native_alarm_hit = 1;
+				if (++cb_alarms >= 4)
+					break;
+				continue;
+			}
+			native_alarm_hit = 1;
+			break;
+		}
+
+		if (use_stop && c->pc == stop_pc)
+			break;
+
+		if (c->pc >= vm->ram_size - 1u || (c->pc & 1u)) {
+			fault(vm, c->pc, 0, "PC out of range");
+			break;
+		}
+
+		if (native_trap_sig == SIGILL) {
+			uint16_t op = s8_be16(vm->ram + c->pc);
+
+			if ((op & 0xF000u) == 0xA000u) {
+				c->pc += 2u;
+				vm->step_count++;
+				mac_trap(vm, op);
+				continue;
+			}
+			/* Privileged (e.g. MOVE SR,<ea>) or unimplemented op. */
+			cpu68k_step_inline(vm);
+			continue;
+		}
+
+		if (native_trap_sig == SIGSEGV || native_trap_sig == SIGBUS) {
+			uint32_t before_pc = c->pc;
+
+			cpu68k_step_inline(vm);
+			if (!c->halted && c->pc == before_pc) {
+				fault(vm, before_pc, 0,
+				      "native fault did not advance PC");
+				break;
+			}
+			continue;
+		}
+
+		if (native_trap_sig == SIGFPE) {
+			fault(vm, c->pc, 0, "divide by zero");
+			break;
+		}
+	}
+
+	in_native_guest = 0;
+	native_jmp_cur = saved_jmp;
+	native_vm = saved_vm;
+	native_depth--;
+	if (armed_timer) {
+		struct itimerval off;
+
+		memset(&off, 0, sizeof(off));
+		setitimer(ITIMER_REAL, &off, 0);
+	}
+	return exits;
+}
+#endif
+
 int cpu68k_run(MacVM *vm, int max_steps)
 {
-	int n = 0;
+#ifdef __m68k__
+	if (vm->native_m68k) {
+		int n = native_run_loop(vm, 0, 0, max_steps);
 
-	while (!vm->cpu.halted && n < max_steps) {
-		cpu68k_step_inline(vm);
-		n++;
+		if (n >= 0)
+			return n;
 	}
-	return n;
+#endif
+	{
+		int n = 0;
+
+		while (!vm->cpu.halted && n < max_steps) {
+			cpu68k_step_inline(vm);
+			n++;
+		}
+		return n;
+	}
 }
 
 int vm_run_until(MacVM *vm, uint32_t stop_pc, int max_steps)
 {
-	int n = 0;
-
-	while (!vm->cpu.halted && vm->cpu.pc != stop_pc && n < max_steps) {
-		cpu68k_step_inline(vm);
-		n++;
+#ifdef __m68k__
+	if (vm->native_m68k && stop_pc < vm->ram_size - 1u &&
+	    vm_rd16(vm, stop_pc) == 0x4AFCu) {
+		if (native_run_loop(vm, stop_pc, 1, max_steps) >= 0)
+			return vm->cpu.pc == stop_pc ? 0 : -1;
 	}
-	return vm->cpu.pc == stop_pc ? 0 : -1;
+#endif
+	{
+		int n = 0;
+
+		while (!vm->cpu.halted && vm->cpu.pc != stop_pc &&
+		       n < max_steps) {
+			cpu68k_step_inline(vm);
+			n++;
+		}
+		return vm->cpu.pc == stop_pc ? 0 : -1;
+	}
 }

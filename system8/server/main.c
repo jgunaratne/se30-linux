@@ -397,6 +397,21 @@ void prefs_save(void)
 	fclose(f);
 }
 
+static void set_oom_score_adj(int score)
+{
+	char buf[16];
+	int fd, n;
+
+	fd = open("/proc/self/oom_score_adj", O_WRONLY | O_CLOEXEC);
+	if (fd < 0)
+		return;
+	n = snprintf(buf, sizeof(buf), "%d\n", score);
+	if (n > 0 && write(fd, buf, (size_t)n) < 0) {
+		/* best effort (requires CAP_SYS_RESOURCE for negative values) */
+	}
+	close(fd);
+}
+
 /* ---- starting programs ---- */
 
 int launch(const char *path, const char *arg)
@@ -451,6 +466,7 @@ int launch(const char *path, const char *arg)
 	if (pid == 0) {
 		int null = open("/dev/null", O_RDONLY);
 
+		set_oom_score_adj(0);
 		if (null >= 0) {
 			dup2(null, 0);
 			if (null > 0)
@@ -517,8 +533,17 @@ void quit_now(int status)
 {
 	char path[sizeof(socket_path) + 8];
 
-	sound_close();
-	screen_close();
+	if (status == 10 || status == 11) {
+		wm_shutdown_screen(status == 11 ? WM_SHUT_RESTART
+						: WM_SHUT_DOWN);
+		wm_paint();
+		screen_flush();
+		sound_close();
+		screen_close_keep();
+	} else {
+		sound_close();
+		screen_close();
+	}
 	input_close();
 	unlink(socket_path);
 	snprintf(path, sizeof(path), "%s.ctl", socket_path);
@@ -1030,8 +1055,10 @@ int main(int argc, char **argv)
 	const char *fb_spec = getenv("S8_FB");
 	const char *audio_spec = getenv("S8_AUDIO");
 	const char *root = getenv("S8_ROOT");
+	const char *shot_path = 0;
 	char ctl_path[sizeof(socket_path) + 8];
 	int use_input = 1;
+	int shut_mode = SHUT_MODE_NONE;
 	int i;
 
 	if (getenv(S8_SOCKET_ENV))
@@ -1047,26 +1074,43 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[i], "-socket") && i + 1 < argc)
 			snprintf(socket_path, sizeof(socket_path), "%s",
 				 argv[++i]);
+		else if (!strcmp(argv[i], "-shot") && i + 1 < argc)
+			shot_path = argv[++i];
 		else if (!strcmp(argv[i], "-nofinder"))
 			want_finder = 0;
 		else if (!strcmp(argv[i], "-noinput"))
 			use_input = 0;
+		else if (!strcmp(argv[i], "-poweroff"))
+			shut_mode = SHUT_MODE_POWEROFF;
+		else if (!strcmp(argv[i], "-restart"))
+			shut_mode = SHUT_MODE_RESTART;
+		else if (!strcmp(argv[i], "-unmount"))
+			shut_mode = SHUT_MODE_UNMOUNT;
+		else if (!strcmp(argv[i], "-safe-off"))
+			shut_mode = SHUT_MODE_SAFE_OFF;
+		else if (!strcmp(argv[i], "-shutting-down"))
+			shut_mode = SHUT_MODE_SHUTTING_DOWN;
 		else {
 			fprintf(stderr, "usage: %s [-fb SPEC] [-audio SPEC] "
 				"[-root DIR] [-socket PATH] [-nofinder] "
-				"[-noinput]\n", argv[0]);
+				"[-noinput] [-poweroff|-restart|-unmount|"
+				"-safe-off|-shutting-down] [-shot PATH]\n",
+				argv[0]);
 			return 2;
 		}
 	}
 	s8_root = root ? root : root_from_self();
 	if (!fb_spec)
 		fb_spec = "fbdev";
+	if (shut_mode != SHUT_MODE_NONE)
+		return shutdown_run(shut_mode, fb_spec, shot_path);
 
 	signal(SIGPIPE, SIG_IGN);
 	signal(SIGCHLD, SIG_IGN);	/* children are not waited for */
 	signal(SIGINT, on_signal);
 	signal(SIGTERM, on_signal);
 	signal(SIGHUP, on_signal);
+	set_oom_score_adj(-500);	/* keep display server alive under OOM */
 
 	sound_open(audio_spec, fb_spec);
 	if (screen_open(fb_spec)) {
@@ -1166,10 +1210,7 @@ int main(int argc, char **argv)
 		control_tick(now);
 		if (finder_at && (int32_t)(now - finder_at) >= 0)
 			start_finder();
-		if (quitting && (!clients || (int32_t)(now - quit_at) >= 0)) {
-			wm_paint();
-			screen_flush();
+		if (quitting && (!clients || (int32_t)(now - quit_at) >= 0))
 			quit_now(exit_status);
-		}
 	}
 }
