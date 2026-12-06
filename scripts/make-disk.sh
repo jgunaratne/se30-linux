@@ -12,6 +12,13 @@
 #             Basilisk II emulator starts from, with the kernel from
 #             build/linux-basilisk. The loader on it starts that kernel in
 #             Basilisk II only (and on Basilisk II, only that kernel).
+#   system8   out/system8.hda  SCSI disk image with the kernel from
+#             build/linux-system8, and with the disk's last partition
+#             made into "Macintosh HD": the whole system, to run from.
+#             That is the root filesystem the kernel also carries
+#             (build/rootfs-system8) and the folders of System 8
+#             (build/system8/volume, from scripts/build-system8.sh). There
+#             is no floppy: System 8 is started from the disk it is on.
 #
 #   CMDLINE='console=ttyS0,9600 console=tty0' scripts/make-disk.sh
 #   FLAGS=verbose,pause NAME=diag scripts/make-disk.sh      out/diag.dsk, .hda
@@ -29,8 +36,9 @@
 #            probe    look for RAM beyond what the ROM reported
 #   COMPRESS how the kernel is packed on the SCSI disk: gzip (default) or
 #            xz. On the floppy it is always xz: nothing bigger fits.
-#   NAME     base name of the images in out/ (default linux-SYSTEM)
-#   SCSI_MB  size of the SCSI disk image in MB (default 16)
+#   NAME     base name of the images in out/ (default linux-SYSTEM, or
+#            system8)
+#   SCSI_MB  size of the SCSI disk image in MB (default 16; 32 for system8)
 #   KINDS    which images to build, of "floppy scsi" (default: both for
 #            se30, floppy for basilisk)
 set -euo pipefail
@@ -44,6 +52,15 @@ case $SYSTEM in
     KINDS=${KINDS:-floppy scsi}
     DEFAULT_CMDLINE="console=tty0"
     ;;
+  system8)
+    K=$PROJ/src/linux
+    KO=$PROJ/build/linux-system8
+    KINDS=${KINDS:-scsi}
+    DEFAULT_CMDLINE="console=tty0"
+    NAME=${NAME:-system8}
+    SCSI_MB=${SCSI_MB:-32}
+    VOLUME=${VOLUME:-$PROJ/build/system8/volume}
+    ;;
   basilisk)
     K=$PROJ/src/linux-mackerel
     KO=$PROJ/build/linux-basilisk
@@ -55,7 +72,7 @@ case $SYSTEM in
     DEFAULT_CMDLINE="console=tty0 fbcon=margin:1"
     ;;
   *)
-    echo "usage: scripts/make-disk.sh [se30|basilisk]" >&2
+    echo "usage: scripts/make-disk.sh [se30|system8|basilisk]" >&2
     exit 1
     ;;
 esac
@@ -129,6 +146,21 @@ for kind in $KINDS; do
     scsi)
       python3 "$SRC/mkdisk.py" kind=scsi boot1="$B/boot1-scsi.bin" "${common[@]}" \
         compress="$COMPRESS" size_mb="$SCSI_MB" out="$PROJ/out/$NAME.hda"
+      # System 8 lives on the partition the other systems leave empty,
+      # and the system moves there to run (system8/tools/ontodisk.c):
+      # so it holds the root filesystem as well as System 8's folders.
+      if [ $SYSTEM = system8 ]; then
+        for dir in "$PROJ/build/rootfs-system8" "$VOLUME"; do
+          [ -d "$dir" ] || { echo "no $dir (see scripts/build-system8.sh)"; exit 1; }
+        done
+        stage=$B/system8-disk
+        rm -rf "$stage"
+        mkdir -p "$stage"
+        cp -a "$PROJ/build/rootfs-system8/." "$stage/"
+        cp -a "$VOLUME/." "$stage/"
+        rm -f "$stage/init"        # only the kernel's copy of it is run
+        python3 "$PROJ/system8/tools/mkvolume.py" "$PROJ/out/$NAME.hda" "$stage"
+      fi
       ;;
   esac
 done

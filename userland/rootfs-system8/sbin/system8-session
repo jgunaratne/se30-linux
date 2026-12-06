@@ -1,0 +1,34 @@
+#!/bin/sh
+# Runs System 8 on the console this is started on, and when its window
+# server ends does what the user asked for: Shut Down, or Restart.
+#
+# init starts this on the Mac's screen and starts it again when it ends.
+# When the system is running from memory because System 8's disk was not
+# found (see /init), it is a root shell instead.
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+export HOME=/root
+
+system="/System Folder/System"
+
+if [ ! -x "$system" ]; then
+    echo
+    echo "  System 8 was not started: no disk with a System Folder was found."
+    echo "  This is the plain system, running from memory."
+    exec /bin/sh -l
+fi
+
+# What the server has to say goes to a file: there is no text on its screen.
+"$system" >> /var/log/system8.log 2>&1
+status=$?
+
+case $status in
+10) echo "System 8: shutting down" > /dev/kmsg
+    poweroff
+    sleep 30 ;;
+11) echo "System 8: restarting" > /dev/kmsg
+    reboot
+    sleep 30 ;;
+0)  ;;
+*)  echo "System 8: the window server ended with status $status" > /dev/kmsg
+    sleep 2 ;;      # not so fast that a failure at start-up spins
+esac

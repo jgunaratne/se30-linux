@@ -1,0 +1,31 @@
+Welcome to System 8
+
+This is a Macintosh desktop in the manner of Copland, the Mac OS 8 that was promised and never shipped: gray "Platinum" windows, a menu bar that belongs to whichever program is in front, a Finder. Underneath it is Mackerel Linux, so the things Copland was meant to bring are simply true here. Every program runs in memory of its own, and one that goes wrong takes nothing else with it. The system decides who runs when, so a busy program does not stop the others, and you can drag a window while its owner is thinking.
+
+Getting around
+
+Double-click a disk or a folder to open it. Click a name once to select it, and click the name again, or press Return, to change it. Drag icons onto folders, between windows, or to the Trash. Hold Option while dragging to copy.
+
+Copying anything big goes on behind the scenes. A window shows how far it has got, and has a button to stop it; meanwhile the Finder is yours, to open another folder or start another copy.
+
+A window's title bar has a close box at the left and, at the right, a zoom box and a box that rolls the window up into its title bar. Double-clicking the title bar rolls it up too. Drag the corner at the bottom right to change a window's size.
+
+Click a menu's title and the menu stays open; or hold the button, slide down and let go on an item. Hold Control and click an icon for a menu of things to do with it.
+
+The fish at the left of the menu bar has About This Computer, which shows how memory is being used. The menu at the right lists the programs that are running. Click the clock to see the date.
+
+The programs
+
+They are in Applications. SimpleText reads and writes text, this file included. Terminal is a window onto the Linux underneath, with a shell in it. Calculator does sums. Appearance changes how everything looks, while it is all running: Platinum, Hi-Tech, Gizmo, or Black & White, which is what an SE/30's own screen shows; and with them the accent color and the pattern of the desktop. Calculator and Appearance are in the menu under the fish as well.
+
+From the keyboard
+
+Command-N makes a folder, Command-O opens what is selected, Command-W closes the window, Command-I gets information, Command-D duplicates, and Command-Delete moves to the Trash. The arrow keys move the selection; typing the start of a name finds it. Command-Up opens the folder a window's folder is in.
+
+On a keyboard without a Command key, or in an emulator that keeps it for itself, Control does the same.
+
+What it runs on
+
+A Macintosh with a 68030 or 68040 and at least 8 MB of memory: the SE/30, IIx and IIcx this was made for, and the Quadra 800 that QEMU emulates, which is where it has been tried. On a black-and-white screen everything is drawn in black and white, as System 7 would; with color it is Platinum.
+
+Shut Down and Restart are in the Special menu. Please use them: this disk is written to as you work.

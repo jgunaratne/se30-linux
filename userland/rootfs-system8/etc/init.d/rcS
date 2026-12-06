@@ -1,0 +1,54 @@
+#!/bin/sh
+# System start-up, for System 8: what the plain system's rcS does
+# (userland/rootfs/etc/init.d/rcS), allowing for /init having been here
+# first, and for the root filesystem being a disk.
+#
+# /init (ontodisk) has already mounted what is needed and set the name of
+# the machine, without starting a program for each as a script must: on a
+# 16 MHz Mac every program started is a tenth of a second. What is here
+# makes sure of it, with nothing but the shell itself where all is well.
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+
+[ -e /proc/mounts ] || mount -t proc proc /proc
+on_disk= have=
+while read -r _ where kind _; do
+    case $where in
+    /) [ "$kind" = ext2 ] && on_disk=yes ;;
+    /sys | /dev | /dev/pts | /tmp | /var) have="$have $where " ;;
+    esac
+done < /proc/mounts
+missing() { case $have in *" $1 "*) return 1 ;; esac; }
+
+missing /sys && mount -t sysfs sysfs /sys
+missing /dev && mount -t devtmpfs devtmpfs /dev
+[ -d /dev/pts ] || mkdir -p /dev/pts
+missing /dev/pts && mount -t devpts devpts /dev/pts
+
+# On a disk, what is only good until the power goes off is kept in memory:
+# it is no use afterwards, and writing wears nothing out this way.
+if [ -n "$on_disk" ]; then
+    missing /tmp && mount -t tmpfs -o size=2m tmpfs /tmp
+    missing /var && mount -t tmpfs -o size=512k tmpfs /var
+fi
+[ -d /var/run ] && [ -d /var/log ] || mkdir -p /var/run /var/log
+
+read -r name < /etc/hostname
+read -r now < /proc/sys/kernel/hostname
+[ "$now" = "$name" ] || hostname "$name"
+
+# Say that userland is up in the kernel log, which reaches every console:
+# also a serial terminal that is showing kernel messages but has no shell.
+info=
+while read -r key value _; do
+    case $key in
+    CPU: | MMU: | FPU:) info="$info${info:+, }${key%:} $value" ;;
+    esac
+done < /proc/cpuinfo
+read -r _ mem _ < /proc/meminfo
+echo "init: userland up: $info, $mem kB of RAM" > /dev/kmsg
+
+# The network comes up in the background, and behind everything else: so
+# that nothing waits for a DHCP server that may not be there, and so that
+# the desktop is not kept waiting by it either. What it has to say is kept
+# to be read: there is no text on the screen for it to appear on.
+nice -n 19 /etc/init.d/network > /var/log/network.log 2>&1 &

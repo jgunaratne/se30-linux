@@ -20,6 +20,11 @@ emulator, which cannot run the system above. It starts the same way, from
 a Mac's ROM through the same boot loader, into a different kernel, also
 with Ethernet: see [Linux in Basilisk II](#linux-in-basilisk-ii).
 
+And a fourth, `out/system8.hda`: the system for real Macs with a Macintosh
+desktop on top of it, a window server, a Finder and a few programs drawn
+the way Copland, the System 8 that Apple never shipped, was going to look.
+See [System 8](#system-8).
+
 > **Status: tested on emulators only.** None of this has run on a real
 > Macintosh, and no emulator available here could run an SE/30 as such.
 > What stands in for it:
@@ -34,6 +39,9 @@ with Ethernet: see [Linux in Basilisk II](#linux-in-basilisk-ii).
 >
 > Basilisk II runs the boot loader, from a floppy, under a IIci's ROM. What
 > the loader starts there is not the SE/30 system.
+>
+> System 8 has run on QEMU's Quadra 800, and with memory for a screen on the
+> machine it was built on.
 >
 > The SE/30's ROM has not booted this, and its video, keyboard, SCSI and
 > floppy hardware and the Ethernet cards made for it have not been
@@ -169,6 +177,41 @@ Basilisk II itself is not among the things the scripts fetch: it is
 expected at `/usr/bin/BasiliskII-nojit`, where Debian's package `basilisk2`
 puts it (`BASILISK=...` for another place).
 
+## System 8
+
+![System 8 on QEMU's Quadra 800](docs/system8-desktop.png)
+
+A Macintosh desktop for the SE/30 system: a window server, a Finder,
+SimpleText, a Terminal, a Calculator and an Appearance control panel, drawn
+the way Copland was going to be. Copland was the "System 8" Apple promised
+for 1996 and never shipped: gray Platinum windows, themes, a Finder that
+went on working while it copied, and underneath them a kernel that kept
+programs out of each other's memory and shared the processor out among
+them. Here that kernel is the one above with one option added, and System 8
+is the part you look at. On a screen with one bit per pixel, such as the
+SE/30's own, it draws in black and white. It is not Mac OS and runs no
+Macintosh programs; its fonts and icons were drawn for it.
+
+```sh
+scripts/build-system8.sh            # the window server, Finder and programs
+scripts/build-userland.sh system8   # the root filesystem
+scripts/build-kernel.sh system8     # the kernel, in build/linux-system8
+scripts/make-disk.sh system8        # out/system8.hda
+scripts/run-system8.sh              # in a window, on QEMU's Quadra 800
+```
+
+These come after `scripts/build-toolchain.sh`, and the fourth needs
+`mke2fs` and `debugfs` (Debian's `e2fsprogs`). There is a SCSI disk image
+and no floppy: System 8 does not fit beside the kernel the way the plain
+system's root filesystem does, so it lives on the disk's last partition,
+and the system moves there from memory as it starts. Without that disk the
+same kernel comes up as the plain system, with its shell.
+
+**It has run on QEMU's Quadra 800, a 68040 many times faster than an SE/30,
+and nowhere else.** [docs/system8.md](docs/system8.md) says how it is put
+together, what the two tests of it cover, how fast it can be reckoned to be
+on a 16 MHz machine, and what all of that leaves unproven.
+
 ## Starting a Mac with it
 
 **From a floppy.** Write `out/linux-se30.dsk` to a high-density floppy
@@ -261,6 +304,8 @@ no test ever opens a window there.
 | `MEDIA=floppy test/mame_boot_test.py` | the same | the same | the same from a floppy, through the ROM's own floppy driver |
 | `MACHINE=iici test/basilisk_boot_test.py` | Basilisk II as a Macintosh IIci (`modelid 5`, 68030 + FPU, 16 MB, 640×480; no MMU, no hardware) | `roms/basilisk/maciici.rom` | the Basilisk II system from its floppy: loader, IIci model detection, 80×30 console, keyboard, Ethernet (DHCP, ping, HTTP, SSH, `dropbearkey`), `poweroff`, real-Mac disk refusal |
 | `MACHINE=se30 test/basilisk_boot_test.py` | Basilisk II as a Macintosh SE/30 (`modelid 3`, 68030 + FPU, 8 MB, 512×342; no MMU, no hardware) | `roms/basilisk/maciici.rom` | the same on the 8 MB / 512×342 SE/30 profile (85×31 `ProFont6x11` console) |
+| `test/system8_host_test.py` | none: System 8 built for this machine, drawing into memory laid out as a 640×480 screen in 256 colors and as an SE/30's 512×342 in black and white | none | the window server, the Finder and the programs, with the compiler's memory and arithmetic checks on: files, windows, menus, the clipboard, appearances; copying behind the scenes, and between two disks; and that what is on the screen is what drawing it all again leaves there |
+| `test/system8_qemu_test.py` | QEMU Quadra 800 (68040) | none; with `roms/qemu/quadra800.rom` also from the ROM | `out/system8.hda`: the system moving from memory onto its disk, the desktop on the frame buffer, the ADB mouse and keyboard, a file copied by the Finder, Terminal, Shut Down; from the ROM with 8 MB; the screen at 1, 2, 4, 8 and 32 bits per pixel |
 
 On 2026-12-06, with the images this tree builds:
 
@@ -271,6 +316,8 @@ passed   QEMU Quadra 800 from its ROM: SCSI disk, network
 passed   QEMU Quadra 800 from its ROM: loader flags, screen, keyboard
 passed   MAME Macintosh IIfx (68030): SCSI disk
 passed   MAME Macintosh IIfx (68030): floppy
+passed   System 8 on this machine: window server, Finder, programs
+passed   System 8 on QEMU Quadra 800: its disk, screen, mouse, keyboard
 passed   Basilisk II Macintosh IIci (16 MB, 640x480): Linux, shell, Ethernet, loader check
 passed   Basilisk II Macintosh SE/30 (8 MB, 512x342): Linux, shell, Ethernet, loader check
 ```
@@ -363,9 +410,11 @@ script. Beyond that:
 boot/       the boot loader, and mkdisk.py, which assembles the images
 kernel/     the kernel configurations, and the platform for Basilisk II
 userland/   BusyBox configurations and the root filesystems' own files
-scripts/    build steps, in the order given above, and the two run-*.sh
+system8/    System 8: its window server, Finder, programs, fonts and icons
+scripts/    build steps, in the order given above, and the three run-*.sh
 test/       tests, one per emulator, and what they share
-docs/       notes on the boot loader and the Mac ROMs, and on Basilisk II
+docs/       notes on the boot loader and the Mac ROMs, on Basilisk II, and
+            on System 8
 ```
 
 `src/`, `build/`, `out/`, `tools/` and `roms/` are created by the scripts

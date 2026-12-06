@@ -6,7 +6,7 @@
 #
 # The tests and what each needs are listed in the README. A test whose ROM
 # image is not in roms/ is skipped and reported as such; the exit status is
-# 0 only if none of those that ran failed. Takes about seven minutes.
+# 0 only if none of those that ran failed. Takes about eight minutes.
 set -u
 PROJ=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
 cd "$PROJ" || exit 1
@@ -50,6 +50,13 @@ run "MAME Macintosh IIfx (68030): SCSI disk" "$IIFX_ROM" \
   python3 test/mame_boot_test.py
 run "MAME Macintosh IIfx (68030): floppy" "$IIFX_ROM" \
   env MEDIA=floppy python3 test/mame_boot_test.py
+
+# System 8 is a separate build too (scripts/build-system8.sh and the three
+# steps after it). On this machine it needs no more than a C compiler.
+run "System 8 on this machine: window server, Finder, programs" "" \
+  python3 test/system8_host_test.py
+run "System 8 on QEMU Quadra 800: its disk, screen, mouse, keyboard" \
+  "$PROJ/out/system8.hda" python3 test/system8_qemu_test.py
 
 # The Basilisk II system is a separate build, and the emulator a separate
 # install: without either there is nothing to test.

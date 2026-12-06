@@ -1,0 +1,15 @@
+# BusyBox init, for System 8. /init has run (it is ontodisk), and has made
+# System 8's disk the root filesystem if it found one.
+::sysinit:/etc/init.d/rcS
+# Mount the other disks, for the Finder to show.
+::sysinit:/sbin/volumes
+
+# The desktop on the Mac's own screen and keyboard. When there was no disk
+# with System 8 on it, this is a root shell instead, as in the plain
+# system...
+tty1::respawn:/sbin/system8-session
+# ...and there is always one on the modem port at 9600 8N1.
+ttyS0::respawn:/sbin/getty -n -l /sbin/rootshell -L ttyS0 9600 vt100
+
+::ctrlaltdel:/sbin/reboot
+::shutdown:/bin/umount -a -r

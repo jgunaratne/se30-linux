@@ -13,6 +13,10 @@
 #             relatives, with an MMU. Source: src/linux, plain Linux 7.3.5,
 #             with kernel/mac_se30_defconfig. Objects in build/linux, root
 #             filesystem from build/rootfs.
+#   system8   The same kernel with what System 8 needs added: the SE/30's
+#             configuration followed by kernel/system8.config. Objects in
+#             build/linux-system8, root filesystem from
+#             build/rootfs-system8 (scripts/build-userland.sh system8).
 #   basilisk  The kernel for the Basilisk II emulator, which has no MMU and
 #             no Macintosh hardware. Source: src/linux-mackerel, with the
 #             platform in kernel/basilisk/ laid over it, and
@@ -24,13 +28,19 @@ set -euo pipefail
 . "$(dirname "$(readlink -f "$0")")/env.sh"
 
 SYSTEM=se30
-case ${1:-} in se30|basilisk) SYSTEM=$1; shift ;; esac
+case ${1:-} in se30|system8|basilisk) SYSTEM=$1; shift ;; esac
 case $SYSTEM in
   se30)
     SRC=$PROJ/src/linux
     O=$PROJ/build/linux
     DEFCONFIG=mac_se30_defconfig
     ROOTFS=$PROJ/build/rootfs
+    ;;
+  system8)
+    SRC=$PROJ/src/linux
+    O=$PROJ/build/linux-system8
+    DEFCONFIG=system8_defconfig
+    ROOTFS=$PROJ/build/rootfs-system8
     ;;
   basilisk)
     SRC=$PROJ/src/linux-mackerel
@@ -56,9 +66,20 @@ if [ $SYSTEM = basilisk ]; then
   fi
 fi
 
-# Our defconfigs live in this repository, not in the kernel tree.
-install -m 644 "$PROJ/kernel/$DEFCONFIG" "$SRC/arch/m68k/configs/$DEFCONFIG"
-if [ ! -f "$O/.config" ] || [ "$PROJ/kernel/$DEFCONFIG" -nt "$O/.config" ]; then
+# Our defconfigs live in this repository, not in the kernel tree. System 8's
+# is put together here: the SE/30's, then the lines it adds.
+CONFIG_IN=$PROJ/kernel/$DEFCONFIG
+if [ $SYSTEM = system8 ]; then
+  CONFIG_IN=$O/$DEFCONFIG
+  cat "$PROJ/kernel/mac_se30_defconfig" "$PROJ/kernel/system8.config" > "$CONFIG_IN.new"
+  if cmp -s "$CONFIG_IN.new" "$CONFIG_IN"; then
+    rm "$CONFIG_IN.new"
+  else
+    mv "$CONFIG_IN.new" "$CONFIG_IN"
+  fi
+fi
+install -m 644 "$CONFIG_IN" "$SRC/arch/m68k/configs/$DEFCONFIG"
+if [ ! -f "$O/.config" ] || [ "$CONFIG_IN" -nt "$O/.config" ]; then
   "${MAKE[@]}" "$DEFCONFIG" >/dev/null
 fi
 

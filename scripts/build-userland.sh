@@ -8,6 +8,15 @@
 #   se30      (the default) For the Macintosh SE/30 kernel. BusyBox from
 #             userland/busybox.config, built with the musl toolchain; scripts
 #             from userland/rootfs; result in build/rootfs.
+#   system8   The same, for the kernel that starts System 8: the files in
+#             userland/rootfs-system8 are laid over it, and three small
+#             programs are added that scripts/build-system8.sh builds (run
+#             it first): ontodisk, which as /init finds the disk System 8
+#             is on and moves the system onto it; volumes, which mounts
+#             the other disks; and s8ctl, with which the tests work System
+#             8. Result in build/rootfs-system8, which is both what the
+#             kernel carries and, with System 8's own folders, what goes
+#             on its disk.
 #   basilisk  For the Basilisk II kernel, which has no MMU. BusyBox from
 #             userland/busybox-basilisk.config, built with the uClibc-ng
 #             toolchain as a "flat" binary; scripts from
@@ -34,8 +43,9 @@ DB_SHA256=e098034a843699200c8c977a991fff73159735bf795d5f72ef672c41a6b1ae81
 DB_SRC=$PROJ/src/dropbear-$DB_VER
 
 SYSTEM=${1:-se30}
+OVERLAY=
 case $SYSTEM in
-  se30)
+  se30|system8)
     CROSS=${CROSS:-$UCROSS}
     O=$PROJ/build/busybox
     DB_O=$PROJ/build/dropbear
@@ -52,6 +62,12 @@ case $SYSTEM in
     FILES=$PROJ/userland/rootfs
     BINARY=busybox
     TOOLCHAIN=linux
+    if [ $SYSTEM = system8 ]; then
+      ROOT=$PROJ/build/rootfs-system8
+      OVERLAY=$PROJ/userland/rootfs-system8
+      S8BIN=$PROJ/build/system8/m68k/bin
+      [ -f "$S8BIN/s8ctl" ] || { echo "no $S8BIN/s8ctl (run scripts/build-system8.sh)"; exit 1; }
+    fi
     ;;
   basilisk)
     CROSS=${CROSS:-$NCROSS}
@@ -75,7 +91,7 @@ case $SYSTEM in
     TOOLCHAIN=uclinux
     ;;
   *)
-    echo "usage: scripts/build-userland.sh [se30|basilisk]" >&2
+    echo "usage: scripts/build-userland.sh [se30|system8|basilisk]" >&2
     exit 1
     ;;
 esac
@@ -166,7 +182,7 @@ fi
 for link in ssh dbclient scp dropbearkey ssh-keygen; do
   ln -sf dropbearmulti "$ROOT/usr/bin/$link"
 done
-if [ $SYSTEM = se30 ]; then
+if [ $SYSTEM != basilisk ]; then
   ln -sf ../bin/dropbearmulti "$ROOT/usr/sbin/dropbear"
 fi
 while IFS= read -r path; do
@@ -177,6 +193,17 @@ done < "$O/busybox.links"
 ln -sf /bin/busybox "$ROOT/init"          # what the kernel runs from an initramfs
 cp -a "$PROJ/userland/rootfs-common/." "$ROOT/"
 cp -a "$FILES/." "$ROOT/"
+if [ -n "$OVERLAY" ]; then
+  cp -a "$OVERLAY/." "$ROOT/"
+  mkdir -p "$ROOT/Volumes"
+  # Its /init is a program of its own. The link goes first, or the program
+  # would be written through it, to wherever it points on this machine.
+  rm -f "$ROOT/init"
+  install -m 755 "$S8BIN/ontodisk" "$ROOT/init"
+  install -m 755 "$S8BIN/volumes" "$ROOT/sbin/volumes"
+  install -m 755 "$S8BIN/s8ctl" "$ROOT/usr/bin/s8ctl"
+  "${CROSS}strip" "$ROOT/init" "$ROOT/sbin/volumes" "$ROOT/usr/bin/s8ctl"
+fi
 
 applets=$(wc -l < "$O/busybox.links")
 echo "busybox $BB_VER: $(stat -c %s "$ROOT/bin/busybox") bytes, $applets applets, $("${CROSS}gcc" -dumpmachine)"
