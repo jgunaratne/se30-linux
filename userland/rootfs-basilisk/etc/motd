@@ -1,0 +1,9 @@
+
+  se30-linux in Basilisk II
+
+  poweroff   switch off, which closes the emulator
+             (so does the close button of its window)
+  reboot     start again from the boot disk
+  eth-up     Ethernet by DHCP (tried once at boot)
+  ssh / scp  Dropbear SSH client (Ed25519 / Curve25519)
+

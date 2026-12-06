@@ -1,0 +1,13 @@
+# Everything below is fetched, built or user-supplied; none of it is source.
+/src/
+/build/
+/out/
+/tools/
+
+# Apple and third-party ROM images are never committed.
+/roms/
+*.rom
+*.ROM
+
+# Python leaves these beside the tests.
+__pycache__/

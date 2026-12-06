@@ -1,0 +1,27 @@
+#!/bin/sh
+# System start-up: mount the kernel filesystems, then start the network.
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+
+hostname -F /etc/hostname
+
+# Say in the kernel log that userland is up, and on what.
+cpu=
+mmu=
+while read -r key value; do
+    case $key in
+    CPU:) cpu=$value ;;
+    MMU:) mmu=$value ;;
+    esac
+done < /proc/cpuinfo
+read -r _ mem _ < /proc/meminfo
+echo "init: userland up: CPU $cpu, MMU $mmu, $mem kB of RAM" > /dev/kmsg
+
+# The network, before the shell: the emulator's DHCP server answers at once,
+# and no answer costs three seconds. There is a network if Basilisk II was
+# given one (its "ether" setting). exec avoids keeping another shell in RAM
+# on a NOMMU system with 8 MB.
+exec /etc/init.d/network

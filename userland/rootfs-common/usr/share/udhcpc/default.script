@@ -1,0 +1,21 @@
+#!/bin/sh
+# Called by udhcpc when a lease is lost, obtained or renewed.
+[ -n "$interface" ] || exit 1
+
+case "$1" in
+deconfig)
+    ifconfig "$interface" 0.0.0.0
+    ;;
+bound|renew)
+    ifconfig "$interface" "$ip" netmask "${subnet:-255.255.255.0}"
+    if [ -n "$router" ]; then
+        route del default 2>/dev/null
+        route add default gw "${router%% *}"
+    fi
+    : > /etc/resolv.conf
+    for d in $dns; do
+        echo "nameserver $d" >> /etc/resolv.conf
+    done
+    echo "$interface: $ip (gateway ${router%% *})"
+    ;;
+esac

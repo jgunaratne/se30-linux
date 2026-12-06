@@ -1,0 +1,26 @@
+#!/bin/sh
+# eth-up                          configure eth0 by DHCP
+# eth-up ADDRESS [GATEWAY [MASK]] configure eth0 with a fixed address
+IF=eth0
+PIDFILE=/var/run/udhcpc.$IF.pid
+
+if [ ! -e /sys/class/net/$IF ]; then
+    echo "eth-up: no $IF (no supported Ethernet card was detected)" >&2
+    exit 1
+fi
+
+# Stop a DHCP client left over from an earlier run.
+[ -f "$PIDFILE" ] && kill "$(cat "$PIDFILE")" 2>/dev/null
+
+if [ $# -eq 0 ]; then
+    ifconfig $IF up
+    # Five tries, then keep trying in the background: the cable may go in later.
+    exec udhcpc -i $IF -p "$PIDFILE" -t 5 -T 2 -b
+fi
+
+ifconfig $IF "$1" netmask "${3:-255.255.255.0}" up
+if [ -n "$2" ]; then
+    route del default 2>/dev/null
+    route add default gw "$2"
+fi
+echo "$IF: $1"

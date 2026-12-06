@@ -1,0 +1,104 @@
+diff --git a/arch/m68k/68000/Makefile b/arch/m68k/68000/Makefile
+index b6a05dc40..d7c797ece 100644
+--- a/arch/m68k/68000/Makefile
++++ b/arch/m68k/68000/Makefile
+@@ -19,5 +19,6 @@ obj-$(CONFIG_UCDIMM)	+= ucsimm.o
+ obj-$(CONFIG_MACKEREL10)	+= entry.o mackerel_entry.o mackerel_traps.o mackerel/
+ obj-$(CONFIG_MACKEREL08)	+= entry.o mackerel_entry.o mackerel_traps.o mackerel/
+ obj-$(CONFIG_MACKERELF)	+= entry.o mackerel_entry.o mackerel_traps.o mackerel-f/
++obj-$(CONFIG_BASILISK)	+= entry.o mackerel_entry.o mackerel_traps.o basilisk/
+ 
+ obj-y			+= head.o
+diff --git a/arch/m68k/Kconfig b/arch/m68k/Kconfig
+index df386fd4f..b163b08fb 100644
+--- a/arch/m68k/Kconfig
++++ b/arch/m68k/Kconfig
+@@ -75,6 +75,7 @@ config HZ
+ 	int
+ 	default 1000 if CLEOPATRA
+ 	default 25 if MACKEREL08 || MACKEREL10 || MACKERELF
++	default 60 if BASILISK
+ 	default 100
+ 
+ config PGTABLE_LEVELS
+diff --git a/arch/m68k/Kconfig.machine b/arch/m68k/Kconfig.machine
+index 577c09d6e..9a754fe4d 100644
+--- a/arch/m68k/Kconfig.machine
++++ b/arch/m68k/Kconfig.machine
+@@ -24,6 +24,23 @@ config MACKERELF
+ 	depends on M68000
+ 	select LEGACY_TIMER_TICK
+ 
++config BASILISK
++	bool "Basilisk II, the Macintosh emulator (NOMMU)"
++	depends on M68000
++	select LEGACY_TIMER_TICK
++	select INPUT
++	select FB_IOMEM_HELPERS if FB
++	help
++	  Basilisk II runs a Macintosh ROM on an emulated 68030 that has no
++	  MMU, and emulates none of a Macintosh's chips: the kernel's
++	  Macintosh support has nothing to work with there. Say Y here for
++	  a kernel that runs in it all the same, without an MMU, and with
++	  the emulator's own services for its screen, keyboard, timer and
++	  clock. It is started by a boot loader on a disk that the Mac's
++	  ROM boots.
++
++	  Such a kernel runs nowhere else: not on a real Macintosh either.
++
+ config AMIGA
+ 	bool "Amiga support"
+ 	depends on MMU
+diff --git a/arch/m68k/kernel/process.c b/arch/m68k/kernel/process.c
+index f5a07a70e..6727bab44 100644
+--- a/arch/m68k/kernel/process.c
++++ b/arch/m68k/kernel/process.c
+@@ -36,6 +36,9 @@
+ 
+ #include <asm/traps.h>
+ #include <asm/machdep.h>
++#ifdef CONFIG_BASILISK
++#include <asm/basilisk.h>
++#endif
+ #include <asm/setup.h>
+ 
+ #include "process.h"
+@@ -45,7 +48,10 @@ asmlinkage void ret_from_kernel_thread(void);
+ 
+ void arch_cpu_idle(void)
+ {
+-#if defined(MACH_ATARI_ONLY)
++#if defined(CONFIG_BASILISK)
++	/* "stop" works there too, but keeps a CPU of the host busy. */
++	basilisk_idle();
++#elif defined(MACH_ATARI_ONLY)
+ 	/* block out HSYNC on the atari (falcon) */
+ 	__asm__("stop #0x2200" : : : "cc");
+ #else
+diff --git a/arch/m68k/kernel/setup_no.c b/arch/m68k/kernel/setup_no.c
+index f724875b1..10c2b3f54 100644
+--- a/arch/m68k/kernel/setup_no.c
++++ b/arch/m68k/kernel/setup_no.c
+@@ -61,6 +61,8 @@ void (*mach_halt)(void);
+ #define CPU_NAME	"MC68EZ328"
+ #elif defined(CONFIG_M68VZ328)
+ #define CPU_NAME	"MC68VZ328"
++#elif defined(CONFIG_BASILISK)
++#define CPU_NAME	"68030 (Basilisk II)"
+ #else
+ #define CPU_NAME	"MC68000"
+ #endif
+diff --git a/lib/fonts/fonts.c b/lib/fonts/fonts.c
+index 4fc66722d..a0419a586 100644
+--- a/lib/fonts/fonts.c
++++ b/lib/fonts/fonts.c
+@@ -390,6 +390,9 @@ const struct font_desc *get_default_font(int xres, int yres,
+ #ifdef CONFIG_FONT_6x11
+ 		if (MACH_IS_MAC && xres < 640 && f->idx == VGA6x11_IDX)
+ 			c = 100;
++		if (IS_ENABLED(CONFIG_BASILISK) && xres < 640 &&
++		    f->idx == VGA6x11_IDX)
++			c = 1100;
+ #endif
+ #endif
+ 		if ((yres < 400) == (f->height <= 8))

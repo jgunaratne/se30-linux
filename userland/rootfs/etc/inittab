@@ -1,0 +1,10 @@
+# BusyBox init. The kernel has unpacked the initramfs and started /init.
+::sysinit:/etc/init.d/rcS
+
+# A root shell on the Mac's own screen and keyboard...
+tty1::respawn:-/bin/sh
+# ...and one on the modem port at 9600 8N1, for a serial terminal.
+ttyS0::respawn:/sbin/getty -n -l /sbin/rootshell -L ttyS0 9600 vt100
+
+::ctrlaltdel:/sbin/reboot
+::shutdown:/bin/umount -a -r

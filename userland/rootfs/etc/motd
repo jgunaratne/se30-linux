@@ -1,0 +1,10 @@
+
+  se30-linux for the Macintosh SE/30
+
+  eth-up                 Ethernet by DHCP (runs at boot)
+  eth-up 192.168.1.250   Ethernet with a fixed address
+  ssh / scp              Dropbear SSH client (Ed25519 / Curve25519)
+  dropbear -R -B         SSH server (generates Ed25519 host key; LAN only)
+  telnetd -l /bin/sh     allow telnet logins (no password: your LAN only)
+  httpd -h /www          serve /www on port 80
+

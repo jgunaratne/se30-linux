@@ -1,0 +1,13 @@
+#!/bin/sh
+# Bring up loopback and, when an Ethernet card was found, eth0 with DHCP.
+# For a fixed address run:  eth-up 192.168.1.250 [gateway [netmask]]
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+
+ifconfig lo 127.0.0.1 up
+
+if [ ! -e /sys/class/net/eth0 ]; then
+    echo "network: no Ethernet card found"
+    exit 0
+fi
+
+eth-up

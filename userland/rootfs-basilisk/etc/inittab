@@ -1,0 +1,7 @@
+# BusyBox init. The kernel has unpacked the initramfs and started /init.
+::sysinit:/etc/init.d/rcS
+
+# A root shell in the emulator's window, on the host's keyboard.
+tty1::respawn:-/bin/sh
+
+::ctrlaltdel:/sbin/reboot

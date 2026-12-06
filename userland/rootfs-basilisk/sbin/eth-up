@@ -1,0 +1,27 @@
+#!/bin/sh
+# eth-up                          configure eth0 by DHCP
+# eth-up ADDRESS [GATEWAY [MASK]] configure eth0 with a fixed address
+IF=eth0
+
+if [ ! -e /sys/class/net/$IF ]; then
+    echo "eth-up: no $IF (Basilisk II was not given a network)" >&2
+    exit 1
+fi
+
+if [ $# -eq 0 ]; then
+    ifconfig $IF up
+    # Three tries a second apart, in the foreground (-f), ending once there
+    # is an address (-q) or none was offered (-n). Left to itself, a client
+    # built for a machine without fork() goes into the background at once,
+    # before it has an address, and says nothing from there. The network
+    # Basilisk II makes up never asks for an address back, so nobody has
+    # to stay around to renew it.
+    exec udhcpc -f -i $IF -t 3 -T 1 -n -q
+fi
+
+ifconfig $IF "$1" netmask "${3:-255.255.255.0}" up
+if [ -n "$2" ]; then
+    route del default 2>/dev/null
+    route add default gw "$2"
+fi
+echo "$IF: $1"

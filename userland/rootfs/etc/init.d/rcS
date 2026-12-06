@@ -1,0 +1,26 @@
+#!/bin/sh
+# System start-up: mount the kernel filesystems, then start the network.
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mkdir -p /dev/pts
+mount -t devpts devpts /dev/pts
+
+hostname -F /etc/hostname
+
+# Say that userland is up in the kernel log, which reaches every console:
+# also a serial terminal that is showing kernel messages but has no shell.
+info=
+while read -r key value _; do
+    case $key in
+    CPU: | MMU: | FPU:) info="$info${info:+, }${key%:} $value" ;;
+    esac
+done < /proc/cpuinfo
+read -r _ mem _ < /proc/meminfo
+echo "init: userland up: $info, $mem kB of RAM" > /dev/kmsg
+
+# The network comes up in the background so the shell prompt does not wait
+# for a DHCP server that may not be there.
+/etc/init.d/network &
