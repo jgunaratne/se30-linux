@@ -819,6 +819,19 @@ static int handle(Client *c, const char *buf, int n, int fd)
 			menu_flash_bar();
 		break;
 	}
+	case S8_C_SOUND_PCM: {
+		S8SoundPcm m;
+		const size_t hdr_sz = offsetof(S8SoundPcm, samples);
+
+		if (n < (int)hdr_sz)
+			break;
+		memcpy(&m, buf, hdr_sz);
+		if (m.count == 0 || m.count > S8_SOUND_PCM_MAX ||
+		    hdr_sz + m.count > (size_t)n)
+			break;
+		sound_pcm((const uint8_t *)buf + hdr_sz, (int)m.count);
+		break;
+	}
 	default:
 		LOG("%s: unknown message %d", c->name, h->type);
 		break;

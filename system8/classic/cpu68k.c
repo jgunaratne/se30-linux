@@ -133,6 +133,7 @@ typedef struct {
 	uint32_t imm;
 } EA;
 
+__attribute__((noinline))
 static uint32_t eval_ext_index(MacVM *vm, uint32_t base, int base_valid)
 {
 	uint16_t ext = fetch16(vm);
@@ -179,7 +180,7 @@ static uint32_t eval_ext_index(MacVM *vm, uint32_t base, int base_valid)
 	}
 }
 
-static EA decode_ea(MacVM *vm, int mode, int reg, int sz)
+static inline EA decode_ea(MacVM *vm, int mode, int reg, int sz)
 {
 	EA ea = { EA_MEM, reg, 0, 0 };
 	Cpu68k *c = &vm->cpu;
@@ -248,7 +249,7 @@ static EA decode_ea(MacVM *vm, int mode, int reg, int sz)
 	return ea;
 }
 
-static uint32_t ea_read(const MacVM *vm, const EA *ea, int sz)
+static inline uint32_t ea_read(const MacVM *vm, const EA *ea, int sz)
 {
 	switch (ea->kind) {
 	case EA_DREG: return vm->cpu.d[ea->reg] & mask_sz(sz);
@@ -259,7 +260,7 @@ static uint32_t ea_read(const MacVM *vm, const EA *ea, int sz)
 	return 0;
 }
 
-static void ea_write(MacVM *vm, const EA *ea, int sz, uint32_t v)
+static inline void ea_write(MacVM *vm, const EA *ea, int sz, uint32_t v)
 {
 	switch (ea->kind) {
 	case EA_DREG: set_reg_sz(&vm->cpu, ea->reg, sz, v); break;
@@ -271,15 +272,25 @@ static void ea_write(MacVM *vm, const EA *ea, int sz, uint32_t v)
 
 /* ---- Arithmetic & Flag Helpers ---- */
 
-static uint32_t do_add(Cpu68k *c, uint32_t dst, uint32_t src, int sz,
-		       int with_x, int set_x)
+static inline uint32_t do_add(Cpu68k *c, uint32_t dst, uint32_t src, int sz,
+			      int with_x, int set_x)
 {
 	uint32_t m = mask_sz(sz), msb = msb_sz(sz);
 	uint32_t a = dst & m, b = src & m;
-	uint64_t sum = (uint64_t)a + (uint64_t)b + (with_x && (c->sr & SR_X) ? 1u : 0u);
-	uint32_t r = (uint32_t)sum & m;
-	int carry = sum > m;
-	int ovf = ((~(a ^ b) & (a ^ r)) & msb) != 0;
+	uint32_t x = (with_x && (c->sr & SR_X)) ? 1u : 0u;
+	uint32_t r;
+	int carry, ovf;
+
+	if (sz == 4) {
+		r = a + b + x;
+		carry = x ? (r <= a) : (r < a);
+	} else {
+		uint32_t sum = a + b + x;
+
+		r = sum & m;
+		carry = sum > m;
+	}
+	ovf = ((~(a ^ b) & (a ^ r)) & msb) != 0;
 
 	c->sr = (uint16_t)(c->sr & ~(SR_N | SR_V | SR_C | (set_x ? SR_X : 0) |
 				     (with_x ? 0 : SR_Z)));
@@ -299,15 +310,14 @@ static uint32_t do_add(Cpu68k *c, uint32_t dst, uint32_t src, int sz,
 	return r;
 }
 
-static uint32_t do_sub(Cpu68k *c, uint32_t dst, uint32_t src, int sz,
-		       int with_x, int set_x)
+static inline uint32_t do_sub(Cpu68k *c, uint32_t dst, uint32_t src, int sz,
+			      int with_x, int set_x)
 {
 	uint32_t m = mask_sz(sz), msb = msb_sz(sz);
 	uint32_t a = dst & m, b = src & m;
-	uint64_t x = (with_x && (c->sr & SR_X)) ? 1u : 0u;
-	uint64_t sub = (uint64_t)b + x;
-	uint32_t r = (uint32_t)((uint64_t)a - sub) & m;
-	int borrow = sub > a;
+	uint32_t x = (with_x && (c->sr & SR_X)) ? 1u : 0u;
+	uint32_t r = (a - b - x) & m;
+	int borrow = x ? (b >= a) : (b > a);
 	int ovf = (((a ^ b) & (a ^ r)) & msb) != 0;
 
 	c->sr = (uint16_t)(c->sr & ~(SR_N | SR_V | SR_C | (set_x ? SR_X : 0) |
@@ -592,7 +602,7 @@ static void exec_group0(MacVM *vm, uint16_t op, uint32_t opc_pc)
 	fault(vm, opc_pc, op, "unimplemented group 0 op");
 }
 
-static void exec_move(MacVM *vm, uint16_t op, int sz)
+static inline void exec_move(MacVM *vm, uint16_t op, int sz)
 {
 	int smode = (op >> 3) & 7, sreg = op & 7;
 	int dmode = (op >> 6) & 7, dreg = (op >> 9) & 7;
@@ -1288,19 +1298,23 @@ static void exec_groupE(MacVM *vm, uint16_t op)
 	}
 }
 
-void cpu68k_step(MacVM *vm)
+static inline void cpu68k_step_inline(MacVM *vm)
 {
 	Cpu68k *c = &vm->cpu;
 	uint32_t opc_pc = c->pc;
 	uint16_t op;
 
-	if (c->halted)
-		return;
-	if (opc_pc + 2u > vm->ram_size) {
+	if (__builtin_expect(opc_pc <= vm->ram_limit, 1)) {
+		op = s8_be16(vm->ram + opc_pc);
+		c->pc = opc_pc + 2u;
+	} else if (vm->ram_size >= 2u && opc_pc <= vm->ram_size - 2u) {
+		op = s8_be16(vm->ram + opc_pc);
+		c->pc = opc_pc + 2u;
+	} else {
 		fault(vm, opc_pc, 0, "PC out of range");
 		return;
 	}
-	op = fetch16(vm);
+	vm->step_count++;
 
 	switch (op >> 12) {
 	case 0x0:
@@ -1360,12 +1374,18 @@ void cpu68k_step(MacVM *vm)
 	}
 }
 
+void cpu68k_step(MacVM *vm)
+{
+	if (!vm->cpu.halted)
+		cpu68k_step_inline(vm);
+}
+
 int cpu68k_run(MacVM *vm, int max_steps)
 {
 	int n = 0;
 
 	while (!vm->cpu.halted && n < max_steps) {
-		cpu68k_step(vm);
+		cpu68k_step_inline(vm);
 		n++;
 	}
 	return n;
@@ -1376,7 +1396,7 @@ int vm_run_until(MacVM *vm, uint32_t stop_pc, int max_steps)
 	int n = 0;
 
 	while (!vm->cpu.halted && vm->cpu.pc != stop_pc && n < max_steps) {
-		cpu68k_step(vm);
+		cpu68k_step_inline(vm);
 		n++;
 	}
 	return vm->cpu.pc == stop_pc ? 0 : -1;

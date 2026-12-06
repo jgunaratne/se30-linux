@@ -22,6 +22,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -50,12 +51,24 @@
 #define ASC_VOLUME		0x806
 #define ASC_CLOCK		0x807
 
+/* Enhanced ASC (Quadra / EASC, version >= 0x10) extended registers. */
+#define EASC_PLAYREC		0x80A
+#define EASC_INT_MASK		0x80F
+#define EASC_FIFO_A_CTRL	0xF04
+#define EASC_FIFO_A_EXT		0xF08
+#define EASC_FIFO_A_IRQ		0xF09
+#define EASC_FIFO_B_CTRL	0xF24
+#define EASC_FIFO_B_EXT		0xF28
+#define EASC_FIFO_B_IRQ		0xF29
+
 #define ASC_IRQ_A_HALF		0x01
 #define ASC_IRQ_A_FULLEMPTY	0x02
 
-#define ASC_PREFILL		896u	/* > 511, well below 1023 */
-#define ASC_REFILL		448u	/* 511 + 448 = 959 < 1023 */
+#define ASC_PREFILL		920u	/* > 511, well below 1023 */
+#define ASC_REFILL		400u	/* 511 + 400 = 911 < 1023 */
+#define ASC_PROACTIVE		100u	/* 911 + 100 = 1011 < 1023 (overflow-proof) */
 #define ASC_TAIL_SILENCE	1024u	/* flushes full 1 KB FIFO before stop */
+#define ASC_RING_SIZE		16384u	/* ~0.73 s live PCM ring buffer */
 
 enum {
 	BE_NONE,
@@ -67,14 +80,18 @@ enum {
 enum {
 	WCMD_PLAY = 1,
 	WCMD_VOLUME,
+	WCMD_PCM,
 	WCMD_QUIT,
 };
 
 typedef struct {
 	uint8_t cmd;
 	uint8_t volume;
-	uint8_t pad[2];
-	char path[S8_PATH_MAX + 64];
+	uint16_t len;
+	union {
+		char path[S8_PATH_MAX + 64];
+		uint8_t pcm[S8_SOUND_PCM_MAX];
+	} u;
 } WorkerCmd;
 
 S8SoundCfg sound_cfg = {
@@ -95,6 +112,7 @@ static int nsound_names;
 
 static unsigned play_count;
 static unsigned flash_count;
+static unsigned long pcm_samples_count;
 static char last_played[S8_SOUND_NAME_MAX];
 static uint32_t playing_until_ms;
 
@@ -272,101 +290,330 @@ static int read_exact_cmd(int fd, WorkerCmd *cmd)
 	return 0;
 }
 
-static void asc_push(volatile uint8_t *asc, const uint8_t *pcm, size_t count,
-		     size_t *pos, size_t n)
+/* Resets ASC/EASC to classic 8-bit unsigned PCM FIFO mode with IRQs off.
+ * On Quadra 800 ROM boot, the startup chime leaves EASC extended FIFO mode
+ * and per-channel IRQs (0x80A, 0xF08/0xF28, 0xF09/0xF29) enabled, which
+ * otherwise triggers an unhandled level-5 autovector 29 (IRQ 116) storm. */
+static void asc_reset_chip(volatile uint8_t *asc)
+{
+	asc[ASC_MODE] = 0;
+	if (asc[ASC_VERSION] & 0xF0) {
+		asc[EASC_PLAYREC] = 0;
+		asc[EASC_INT_MASK] = 0;
+		asc[EASC_FIFO_A_EXT] = 0;
+		asc[EASC_FIFO_B_EXT] = 0;
+		asc[EASC_FIFO_A_IRQ] = 0;
+		asc[EASC_FIFO_B_IRQ] = 0;
+		asc[EASC_FIFO_A_CTRL] = 0;
+		asc[EASC_FIFO_A_CTRL + 1] = 0;
+		asc[EASC_FIFO_B_CTRL] = 0;
+		asc[EASC_FIFO_B_CTRL + 1] = 0;
+	}
+	asc[ASC_FIFOMODE] = 0x80;
+	asc[ASC_FIFOMODE] = 0x00;
+	(void)asc[ASC_FIFOIRQ];
+}
+
+typedef struct {
+	uint8_t data[ASC_RING_SIZE];
+	size_t head;
+	size_t tail;
+	size_t used;
+} PcmRing;
+
+static void ring_clear(PcmRing *r)
+{
+	r->head = r->tail = r->used = 0;
+}
+
+static void ring_push(PcmRing *r, const uint8_t *src, size_t n)
+{
+	size_t i;
+
+	if (n >= ASC_RING_SIZE) {
+		src += n - ASC_RING_SIZE;
+		n = ASC_RING_SIZE;
+		ring_clear(r);
+	}
+	while (r->used + n > ASC_RING_SIZE) {
+		r->head = (r->head + 1u) % ASC_RING_SIZE;
+		r->used--;
+	}
+	for (i = 0; i < n; i++) {
+		r->data[r->tail] = src[i];
+		r->tail = (r->tail + 1u) % ASC_RING_SIZE;
+		r->used++;
+	}
+}
+
+static uint8_t next_mixed_sample(S8Pcm *clip, size_t *clip_pos, PcmRing *ring,
+				 int *had_audio)
+{
+	int have_c = (*clip_pos < clip->count);
+	int have_r = (ring->used > 0);
+	uint8_t a = 0x80, b = 0x80;
+
+	if (have_c)
+		a = clip->samples[(*clip_pos)++];
+	if (have_r) {
+		b = ring->data[ring->head];
+		ring->head = (ring->head + 1u) % ASC_RING_SIZE;
+		ring->used--;
+	}
+	if (!have_c && !have_r) {
+		*had_audio = 0;
+		return 0x80;
+	}
+	*had_audio = 1;
+	if (have_c && have_r) {
+		int v = (int)a + (int)b - 128;
+
+		if (v < 0)
+			v = 0;
+		if (v > 255)
+			v = 255;
+		return (uint8_t)v;
+	}
+	return have_c ? a : b;
+}
+
+static void asc_feed(volatile uint8_t *asc, S8Pcm *clip, size_t *clip_pos,
+		     PcmRing *ring, size_t n, size_t *tail_silence)
 {
 	size_t i;
 
 	for (i = 0; i < n; i++) {
-		uint8_t s = (*pos < count) ? pcm[*pos] : 0x80;
+		int had = 0;
+		uint8_t s = next_mixed_sample(clip, clip_pos, ring, &had);
 
 		asc[ASC_FIFO_A] = s;
 		asc[ASC_FIFO_B] = s;
-		(*pos)++;
+		if (had)
+			*tail_silence = 0;
+		else
+			(*tail_silence)++;
 	}
 }
 
-/* Streams one PCM clip into the ASC FIFO. Returns:
- *   0  completed cleanly,
- *   1  interrupted by a new WCMD_PLAY placed in *next_cmd,
- *  -1  worker should quit. */
-static int asc_stream(volatile uint8_t *asc, const S8Pcm *pcm, int volume,
-		      int cmd_fd, WorkerCmd *next_cmd)
+static void asc_worker_loop(int cmd_fd, volatile uint8_t *asc)
 {
-	size_t pos = 0, total = pcm->count + ASC_TAIL_SILENCE;
-	uint32_t last_feed;
-	int cur_vol = volume;
+	PcmRing ring;
+	S8Pcm clip = { 0, 0 };
+	size_t clip_pos = 0, tail_silence = 0;
+	int active = 0, cur_vol = S8_SOUND_VOL_DEFAULT, proactive_done = 0;
+	int underflow_probed = 0;
+	uint32_t last_feed = 0, last_half_ms = 0, pcm_wait_start = 0;
+	struct sched_param sp;
 
-	if (cur_vol <= 0 || pcm->count == 0)
-		return 0;
-
-	asc[ASC_MODE] = 0;
-	asc[ASC_CLOCK] = 0;		/* 22257 Hz Mac native rate */
-	asc[ASC_CONTROL] = 0x02;	/* stereo analog FIFO output */
-	asc[ASC_FIFOMODE] = 0x80;	/* clear both FIFOs */
-	asc[ASC_FIFOMODE] = 0x00;
-	asc[ASC_VOLUME] = asc_vol_reg(cur_vol);
-	(void)asc[ASC_FIFOIRQ];		/* clear stale status */
-	asc[ASC_MODE] = 1;		/* enable FIFO playback */
-
-	asc_push(asc, pcm->samples, pcm->count, &pos, ASC_PREFILL);
-	last_feed = now_ms();
-
-	/* Keep the FIFO between ~450 and ~895 bytes throughout the sound plus
-	 * a full 1024-byte silence tail, then turn ASC_MODE off before cnt can
-	 * hit 0: on Quadra A/UX IRQ routing an empty FIFO asserts CPU level-5
-	 * autovector 29 (vector 116), which Linux has no handler for. */
-	while (pos < total) {
-		struct pollfd pfd = { cmd_fd, POLLIN, 0 };
-		uint8_t st;
-		uint32_t now;
-
-		if (poll(&pfd, 1, 2) > 0 && (pfd.revents & (POLLIN | POLLHUP))) {
-			WorkerCmd incoming;
-
-			if (read_exact_cmd(cmd_fd, &incoming) < 0 ||
-			    incoming.cmd == WCMD_QUIT) {
-				asc[ASC_MODE] = 0;
-				(void)asc[ASC_FIFOIRQ];
-				return -1;
-			}
-			if (incoming.cmd == WCMD_VOLUME) {
-				cur_vol = incoming.volume;
-				asc[ASC_VOLUME] = asc_vol_reg(cur_vol);
-				if (cur_vol == 0) {
-					asc[ASC_MODE] = 0;
-					(void)asc[ASC_FIFOIRQ];
-					return 0;
-				}
-			} else if (incoming.cmd == WCMD_PLAY) {
-				asc[ASC_MODE] = 0;
-				(void)asc[ASC_FIFOIRQ];
-				*next_cmd = incoming;
-				return 1;
-			}
-		}
-
-		st = asc[ASC_FIFOIRQ];
-		now = now_ms();
-		if (st & ASC_IRQ_A_HALF) {
-			size_t want = (st & ASC_IRQ_A_FULLEMPTY)
-					      ? ASC_PREFILL
-					      : ASC_REFILL;
-			size_t chunk = total - pos;
-
-			if (chunk > want)
-				chunk = want;
-			asc_push(asc, pcm->samples, pcm->count, &pos, chunk);
-			last_feed = now;
-		} else if ((int32_t)(now - last_feed) > 250) {
-			/* Audio backend is stalled: stop cleanly. */
-			break;
+	memset(&ring, 0, sizeof(ring));
+	memset(&sp, 0, sizeof(sp));
+	sp.sched_priority = 50;
+	if (sched_setscheduler(0, SCHED_FIFO, &sp) < 0) {
+		if (nice(-10) < 0) {
+			/* best effort */
 		}
 	}
 
-	asc[ASC_MODE] = 0;
-	(void)asc[ASC_FIFOIRQ];
-	return 0;
+	asc_reset_chip(asc);
+
+	for (;;) {
+		struct pollfd pfd = { cmd_fd, POLLIN, 0 };
+		int timeout = active ? 1 : (ring.used > 0 ? 10 : -1);
+		int quit = 0;
+
+		if (poll(&pfd, 1, timeout) > 0 &&
+		    (pfd.revents & (POLLIN | POLLHUP))) {
+			do {
+				WorkerCmd cmd;
+
+				if (read_exact_cmd(cmd_fd, &cmd) < 0 ||
+				    cmd.cmd == WCMD_QUIT) {
+					quit = 1;
+					break;
+				}
+				if (cmd.cmd == WCMD_VOLUME) {
+					cur_vol = cmd.volume;
+					if (active)
+						asc[ASC_VOLUME] =
+							asc_vol_reg(cur_vol);
+					if (cur_vol == 0) {
+						if (active) {
+							asc[ASC_MODE] = 0;
+							(void)asc[ASC_FIFOIRQ];
+							active = 0;
+						}
+						tail_silence = 0;
+						pcm_wait_start = 0;
+						s8_pcm_free(&clip);
+						clip_pos = 0;
+						ring_clear(&ring);
+					}
+				} else if (cmd.cmd == WCMD_PLAY) {
+					S8Pcm fresh = { 0, 0 };
+					int ok = -1;
+
+					cur_vol = cmd.volume;
+					if (cmd.u.path[0])
+						ok = s8_wav_load_file(
+							cmd.u.path, &fresh);
+					if (ok < 0)
+						ok = s8_pcm_fallback_beep(
+							&fresh);
+					if (ok == 0 && cur_vol > 0 &&
+					    fresh.count > 0) {
+						s8_pcm_free(&clip);
+						clip = fresh;
+						clip_pos = 0;
+						tail_silence = 0;
+						if (active)
+							asc[ASC_VOLUME] =
+								asc_vol_reg(
+									cur_vol);
+					} else {
+						s8_pcm_free(&fresh);
+					}
+				} else if (cmd.cmd == WCMD_PCM) {
+					if (cmd.volume > 0 && cmd.len > 0 &&
+					    cmd.len <= S8_SOUND_PCM_MAX) {
+						cur_vol = cmd.volume;
+						ring_push(&ring, cmd.u.pcm,
+							  cmd.len);
+						if (!active && !pcm_wait_start)
+							pcm_wait_start =
+								now_ms();
+						if (active)
+							asc[ASC_VOLUME] =
+								asc_vol_reg(
+									cur_vol);
+					}
+				}
+				pfd.revents = 0;
+			} while (poll(&pfd, 1, 0) > 0 &&
+				 (pfd.revents & (POLLIN | POLLHUP)));
+		}
+
+		if (quit)
+			break;
+
+		if (!active) {
+			int want_start = 0;
+
+			if (cur_vol > 0) {
+				if (clip_pos < clip.count)
+					want_start = 1;
+				else if (ring.used >= ASC_PREFILL)
+					want_start = 1;
+				else if (ring.used > 0 &&
+					 (int32_t)(now_ms() - pcm_wait_start) >=
+						 35)
+					want_start = 1;
+			}
+			if (want_start) {
+				asc_reset_chip(asc);
+				asc[ASC_CLOCK] = 0;	/* 22257 Hz native */
+				asc[ASC_CONTROL] = 0x02;/* stereo analog FIFO */
+				asc[ASC_FIFOMODE] = 0x80;
+				asc[ASC_FIFOMODE] = 0x00;
+				asc[ASC_VOLUME] = asc_vol_reg(cur_vol);
+				(void)asc[ASC_FIFOIRQ];
+				asc[ASC_MODE] = 1;
+				tail_silence = 0;
+				asc_feed(asc, &clip, &clip_pos, &ring,
+					 ASC_PREFILL, &tail_silence);
+				last_feed = now_ms();
+				last_half_ms = last_feed;
+				proactive_done = 1;	/* already at 920 */
+				underflow_probed = 0;
+				pcm_wait_start = 0;
+				active = 1;
+			}
+		} else {
+			uint8_t st = asc[ASC_FIFOIRQ];
+			uint32_t now = now_ms();
+
+			if (st & ASC_IRQ_A_HALF) {
+				size_t want = (st & ASC_IRQ_A_FULLEMPTY)
+						      ? ASC_PREFILL
+						      : ASC_REFILL;
+
+				asc_feed(asc, &clip, &clip_pos, &ring, want,
+					 &tail_silence);
+				last_feed = now;
+				last_half_ms = now;
+				proactive_done = 0;
+				underflow_probed = 0;
+				if (tail_silence >= ASC_TAIL_SILENCE) {
+					asc[ASC_MODE] = 0;
+					(void)asc[ASC_FIFOIRQ];
+					active = 0;
+					tail_silence = 0;
+					pcm_wait_start = 0;
+					s8_pcm_free(&clip);
+					clip_pos = 0;
+				}
+			} else if (!proactive_done &&
+				   (int32_t)(now - last_feed) >= 10) {
+				/* One overflow-proof proactive top-up (911+100
+				 * = 1011 < 1023 even at zero drain) keeps FIFO
+				 * headroom > 35 ms under heavy CPU load. */
+				asc_feed(asc, &clip, &clip_pos, &ring,
+					 ASC_PROACTIVE, &tail_silence);
+				last_feed = now;
+				proactive_done = 1;
+				underflow_probed = 0;
+				if (tail_silence >= ASC_TAIL_SILENCE) {
+					asc[ASC_MODE] = 0;
+					(void)asc[ASC_FIFOIRQ];
+					active = 0;
+					tail_silence = 0;
+					pcm_wait_start = 0;
+					s8_pcm_free(&clip);
+					clip_pos = 0;
+				}
+			} else if (!underflow_probed &&
+				   (int32_t)(now - last_feed) >= 48) {
+				/* If a kernel stall drained the FIFO and the
+				 * level-5 IRQ handler already read ASC_FIFOIRQ,
+				 * int_status reads 0. Writing one sample
+				 * re-latches HALF_FULL when cnt == 0 without
+				 * overflowing a stalled FIFO (max 1012 < 1023). */
+				asc_feed(asc, &clip, &clip_pos, &ring, 1,
+					 &tail_silence);
+				underflow_probed = 1;
+				if (asc[ASC_FIFOIRQ] & ASC_IRQ_A_HALF) {
+					asc_feed(asc, &clip, &clip_pos, &ring,
+						 ASC_REFILL, &tail_silence);
+					last_feed = now;
+					last_half_ms = now;
+					proactive_done = 0;
+					underflow_probed = 0;
+					if (tail_silence >= ASC_TAIL_SILENCE) {
+						asc[ASC_MODE] = 0;
+						(void)asc[ASC_FIFOIRQ];
+						active = 0;
+						tail_silence = 0;
+						pcm_wait_start = 0;
+						s8_pcm_free(&clip);
+						clip_pos = 0;
+					}
+				}
+			} else if ((int32_t)(now - last_half_ms) > 250) {
+				/* Audio backend stalled: stop cleanly. */
+				asc[ASC_MODE] = 0;
+				(void)asc[ASC_FIFOIRQ];
+				active = 0;
+				tail_silence = 0;
+				pcm_wait_start = 0;
+				s8_pcm_free(&clip);
+				clip_pos = 0;
+				ring_clear(&ring);
+			}
+		}
+	}
+
+	s8_pcm_free(&clip);
+	asc_reset_chip(asc);
+	munmap((void *)asc, ASC_MAP_SIZE);
 }
 
 static char host_tmp_path[64];
@@ -382,6 +629,63 @@ static void host_stop_child(pid_t *child)
 		unlink(host_tmp_path);
 		host_tmp_path[0] = 0;
 	}
+}
+
+static void host_stream_close(int *fd, pid_t *pid)
+{
+	if (*fd >= 0) {
+		close(*fd);
+		*fd = -1;
+	}
+	if (*pid > 0) {
+		waitpid(*pid, 0, 0);
+		*pid = -1;
+	}
+}
+
+static int host_stream_open(int *fd, pid_t *pid)
+{
+	int pfd[2];
+	pid_t child;
+
+	if (*fd >= 0)
+		return 0;
+	if (!host_player[0] || pipe2(pfd, O_CLOEXEC) < 0)
+		return -1;
+	child = fork();
+	if (child < 0) {
+		close(pfd[0]);
+		close(pfd[1]);
+		return -1;
+	}
+	if (child == 0) {
+		int nullfd = open("/dev/null", O_RDWR);
+
+		dup2(pfd[0], 0);
+		close(pfd[0]);
+		close(pfd[1]);
+		if (nullfd >= 0) {
+			dup2(nullfd, 1);
+			dup2(nullfd, 2);
+			if (nullfd > 2)
+				close(nullfd);
+		}
+		if (!strcmp(host_player, "pw-play"))
+			execlp("pw-play", "pw-play", "--raw", "--rate", "22257",
+			       "--channels", "1", "--format", "u8", "-",
+			       (char *)0);
+		else if (!strcmp(host_player, "paplay"))
+			execlp("paplay", "paplay", "--raw", "--rate=22257",
+			       "--channels=1", "--format=u8", (char *)0);
+		else
+			execlp("aplay", "aplay", "-q", "-t", "raw", "-f", "U8",
+			       "-r", "22257", "-c", "1", (char *)0);
+		_exit(127);
+	}
+	close(pfd[0]);
+	*fd = pfd[1];
+	*pid = child;
+	return 0;
 }
 
 static void host_play_pcm(const S8Pcm *pcm, int volume, pid_t *child)
@@ -436,69 +740,85 @@ static void host_play_pcm(const S8Pcm *pcm, int volume, pid_t *child)
 	}
 }
 
-static void worker_loop(int cmd_fd, volatile uint8_t *asc)
+static void host_worker_loop(int cmd_fd)
 {
-	WorkerCmd cmd;
-	int have_pending = 0;
-	pid_t host_child = -1;
-
-	signal(SIGPIPE, SIG_IGN);
-	signal(SIGCHLD, SIG_DFL);
-	if (asc) {
-		if (nice(-10) < 0) {
-			/* best effort */
-		}
-	}
+	pid_t host_child = -1, stream_pid = -1;
+	int stream_fd = -1;
+	uint32_t stream_last_ms = 0;
 
 	for (;;) {
-		if (!have_pending) {
-			if (read_exact_cmd(cmd_fd, &cmd) < 0)
-				break;
-		}
-		have_pending = 0;
+		struct pollfd pfd = { cmd_fd, POLLIN, 0 };
+		int timeout = (stream_fd >= 0) ? 200 : -1;
+		int r = poll(&pfd, 1, timeout);
 
-		if (cmd.cmd == WCMD_QUIT)
-			break;
-		if (cmd.cmd == WCMD_VOLUME) {
-			if (asc)
-				asc[ASC_VOLUME] = asc_vol_reg(cmd.volume);
+		if (r == 0) {
+			if (stream_fd >= 0 &&
+			    (int32_t)(now_ms() - stream_last_ms) >= 500)
+				host_stream_close(&stream_fd, &stream_pid);
 			continue;
 		}
-		if (cmd.cmd == WCMD_PLAY) {
-			S8Pcm pcm;
-			int ok = -1;
-
-			if (cmd.path[0])
-				ok = s8_wav_load_file(cmd.path, &pcm);
-			if (ok < 0)
-				ok = s8_pcm_fallback_beep(&pcm);
-			if (ok < 0)
+		if (r < 0) {
+			if (errno == EINTR)
 				continue;
+			break;
+		}
+		if (pfd.revents & (POLLIN | POLLHUP)) {
+			WorkerCmd cmd;
 
-			if (asc) {
-				WorkerCmd next;
-				int r = asc_stream(asc, &pcm, cmd.volume,
-						   cmd_fd, &next);
-
-				s8_pcm_free(&pcm);
-				if (r < 0)
-					break;
-				if (r > 0) {
-					cmd = next;
-					have_pending = 1;
+			if (read_exact_cmd(cmd_fd, &cmd) < 0 ||
+			    cmd.cmd == WCMD_QUIT)
+				break;
+			if (cmd.cmd == WCMD_VOLUME) {
+				if (cmd.volume == 0) {
+					host_stop_child(&host_child);
+					host_stream_close(&stream_fd,
+							  &stream_pid);
 				}
-			} else {
-				host_play_pcm(&pcm, cmd.volume, &host_child);
-				s8_pcm_free(&pcm);
+			} else if (cmd.cmd == WCMD_PLAY) {
+				S8Pcm pcm;
+				int ok = -1;
+
+				if (cmd.u.path[0])
+					ok = s8_wav_load_file(cmd.u.path, &pcm);
+				if (ok < 0)
+					ok = s8_pcm_fallback_beep(&pcm);
+				if (ok == 0) {
+					host_play_pcm(&pcm, cmd.volume,
+						      &host_child);
+					s8_pcm_free(&pcm);
+				}
+			} else if (cmd.cmd == WCMD_PCM) {
+				if (cmd.volume > 0 && cmd.len > 0 &&
+				    cmd.len <= S8_SOUND_PCM_MAX &&
+				    host_stream_open(&stream_fd,
+						     &stream_pid) == 0) {
+					uint8_t scaled[S8_SOUND_PCM_MAX];
+
+					s8_pcm_scale(scaled, cmd.u.pcm,
+						     cmd.len, cmd.volume);
+					if (write(stream_fd, scaled, cmd.len) !=
+					    (ssize_t)cmd.len)
+						host_stream_close(&stream_fd,
+								  &stream_pid);
+					else
+						stream_last_ms = now_ms();
+				}
 			}
 		}
 	}
 
-	if (asc) {
-		asc[ASC_MODE] = 0;
-		munmap((void *)asc, ASC_MAP_SIZE);
-	}
 	host_stop_child(&host_child);
+	host_stream_close(&stream_fd, &stream_pid);
+}
+
+static void worker_loop(int cmd_fd, volatile uint8_t *asc)
+{
+	signal(SIGPIPE, SIG_IGN);
+	signal(SIGCHLD, SIG_DFL);
+	if (asc)
+		asc_worker_loop(cmd_fd, asc);
+	else
+		host_worker_loop(cmd_fd);
 	close(cmd_fd);
 	_exit(0);
 }
@@ -556,10 +876,16 @@ static int ensure_worker(void)
 	return 0;
 }
 
-static void send_worker(const WorkerCmd *cmd)
+static void send_worker(const WorkerCmd *cmd, int nonblock)
 {
 	if (worker_fd < 0)
 		return;
+	if (nonblock) {
+		struct pollfd pfd = { worker_fd, POLLOUT, 0 };
+
+		if (poll(&pfd, 1, 0) <= 0 || !(pfd.revents & POLLOUT))
+			return;
+	}
 	if (write(worker_fd, cmd, sizeof(*cmd)) != (ssize_t)sizeof(*cmd)) {
 		close(worker_fd);
 		worker_fd = -1;
@@ -644,6 +970,7 @@ void sound_open(const char *spec, const char *fb_spec)
 	host_player[0] = 0;
 	play_count = 0;
 	flash_count = 0;
+	pcm_samples_count = 0;
 	last_played[0] = 0;
 	playing_until_ms = 0;
 
@@ -674,6 +1001,7 @@ void sound_open(const char *spec, const char *fb_spec)
 			phys = strtoul(spec + 4, 0, 0);
 		asc = open_asc_mmio(phys, &ver);
 		if (asc) {
+			asc_reset_chip(asc);
 			munmap((void *)asc, ASC_MAP_SIZE);
 			asc_phys_addr = phys;
 			backend = BE_ASC;
@@ -702,9 +1030,11 @@ void sound_open(const char *spec, const char *fb_spec)
 void sound_close(void)
 {
 	if (worker_fd >= 0) {
-		WorkerCmd quit = { WCMD_QUIT, 0, { 0, 0 }, "" };
+		WorkerCmd quit;
 
-		send_worker(&quit);
+		memset(&quit, 0, sizeof(quit));
+		quit.cmd = WCMD_QUIT;
+		send_worker(&quit, 0);
 		close(worker_fd);
 		worker_fd = -1;
 	}
@@ -791,18 +1121,55 @@ int sound_play(const char *name)
 		memset(&cmd, 0, sizeof(cmd));
 		cmd.cmd = WCMD_PLAY;
 		cmd.volume = (uint8_t)vol;
-		snprintf(cmd.path, sizeof(cmd.path), "%s", path);
+		snprintf(cmd.u.path, sizeof(cmd.u.path), "%s", path);
 		if (path[0] && !stat(path, &st) && st.st_size > 44)
 			est_ms = (uint32_t)(((uint64_t)(st.st_size - 44) * 1000u)
 					    / S8_AUDIO_RATE) + 120u;
 		playing_until_ms = now_ms() + est_ms;
-		send_worker(&cmd);
+		send_worker(&cmd, 0);
 		return 1;
 	}
 
 	/* No hardware backend: caller flashes menu bar as visual feedback. */
 	flash_count++;
 	return 0;
+}
+
+void sound_pcm(const uint8_t *samples, int count)
+{
+	int vol = sound_cfg.muted ? 0 : (int)sound_cfg.volume;
+
+	if (!samples || count <= 0 || vol <= 0)
+		return;
+	if (count > S8_SOUND_PCM_MAX)
+		count = S8_SOUND_PCM_MAX;
+	pcm_samples_count += (unsigned long)count;
+
+	if (backend == BE_WAV) {
+		uint8_t scaled[S8_SOUND_PCM_MAX];
+
+		s8_pcm_scale(scaled, samples, (size_t)count, vol);
+		s8_wav_append_file(wav_out_path, scaled, (size_t)count,
+				   S8_AUDIO_RATE);
+		return;
+	}
+
+	if (backend == BE_ASC || backend == BE_HOST) {
+		WorkerCmd cmd;
+		uint32_t est_ms;
+
+		if (ensure_worker() < 0)
+			return;
+		memset(&cmd, 0, sizeof(cmd));
+		cmd.cmd = WCMD_PCM;
+		cmd.volume = (uint8_t)vol;
+		cmd.len = (uint16_t)count;
+		memcpy(cmd.u.pcm, samples, (size_t)count);
+		est_ms = (uint32_t)(((uint64_t)count * 1000u) / S8_AUDIO_RATE) +
+			 100u;
+		playing_until_ms = now_ms() + est_ms;
+		send_worker(&cmd, 1);
+	}
 }
 
 void sound_set(const S8SoundCfg *cfg, int action)
@@ -832,7 +1199,7 @@ void sound_set(const S8SoundCfg *cfg, int action)
 			memset(&cmd, 0, sizeof(cmd));
 			cmd.cmd = WCMD_VOLUME;
 			cmd.volume = sound_cfg.muted ? 0 : sound_cfg.volume;
-			send_worker(&cmd);
+			send_worker(&cmd, 0);
 		}
 	}
 	broadcast_sound();
@@ -847,10 +1214,11 @@ int sound_status(char *out, int room)
 
 	return snprintf(out, room,
 			"sound\tvolume=%u\tmuted=%u\talert=%s\tbackend=%s\t"
-			"hw=%u\tplays=%u\tflashes=%u\tlast=%s\tplaying=%d\n",
+			"hw=%u\tplays=%u\tflashes=%u\tlast=%s\tplaying=%d\t"
+			"pcm=%lu\n",
 			sound_cfg.volume, sound_cfg.muted, sound_cfg.alert,
 			backend_desc, sound_cfg.hw_available, play_count,
-			flash_count, last_played, playing);
+			flash_count, last_played, playing, pcm_samples_count);
 }
 
 int sound_list_text(char *out, int room)

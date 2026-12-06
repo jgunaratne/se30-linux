@@ -240,10 +240,120 @@ static void bm1_copybits(MacVM *vm, const OffBM *dst, S8Rect dst_r,
 {
 	S8Rect clip = s8_rect_intersect(dst_r, dst->clip);
 	int x, y;
+	int m = mode & 7;
 
 	if (s8_rect_empty(clip) || s8_rect_empty(src_r) || !src_bits ||
 	    src_rb <= 0)
 		return;
+	/* Fast 1:1 unscaled path (no per-pixel 64-bit divisions on m68k). */
+	if (src_r.w == dst_r.w && src_r.h == dst_r.h) {
+		int sdx = src_r.x - dst_r.x - src_bounds.x;
+		int sdy = src_r.y - dst_r.y - src_bounds.y;
+		int x0 = clip.x, x1 = clip.x + clip.w;
+		int y0 = clip.y, y1 = clip.y + clip.h;
+		int smax_x = src_bounds.w;
+		int dmax_x = dst->br - dst->bl;
+		int inv = (m & 4) ? 1 : 0;
+		int base = m & 3;
+
+		if (smax_x > src_rb * 8)
+			smax_x = src_rb * 8;
+		if (dmax_x > dst->rb * 8)
+			dmax_x = dst->rb * 8;
+		if (x0 < dst->bl)
+			x0 = dst->bl;
+		if (x1 > dst->bl + dmax_x)
+			x1 = dst->bl + dmax_x;
+		if (x0 + sdx < 0)
+			x0 = -sdx;
+		if (x1 + sdx > smax_x)
+			x1 = smax_x - sdx;
+		if (y0 < dst->bt)
+			y0 = dst->bt;
+		if (y1 > dst->bb)
+			y1 = dst->bb;
+		if (y0 + sdy < 0)
+			y0 = -sdy;
+		if (y1 + sdy > src_bounds.h)
+			y1 = src_bounds.h - sdy;
+		if (x0 >= x1 || y0 >= y1)
+			return;
+		for (y = y0; y < y1; y++) {
+			const uint8_t *srow = src_bits + (y + sdy) * src_rb;
+			uint8_t *drow = vm->ram + dst->base +
+					(y - dst->bt) * dst->rb;
+			int srx = x0 + sdx;
+			int drx = x0 - dst->bl;
+			int rem = x1 - x0;
+
+			if ((srx & 7) == (drx & 7)) {
+				while (rem > 0 && (drx & 7)) {
+					int bit = ((srow[srx >> 3] >>
+						    (7 - (srx & 7))) & 1) ^ inv;
+					uint8_t mask = (uint8_t)(1u << (7 - (drx & 7)));
+					uint8_t *db = drow + (drx >> 3);
+
+					if (base == 0) {
+						if (bit) *db |= mask;
+						else *db &= (uint8_t)~mask;
+					} else if (bit) {
+						if (base == 1) *db |= mask;
+						else if (base == 2) *db ^= mask;
+						else *db &= (uint8_t)~mask;
+					}
+					srx++;
+					drx++;
+					rem--;
+				}
+				{
+					const uint8_t *sp = srow + (srx >> 3);
+					uint8_t *dp = drow + (drx >> 3);
+					int nbytes = rem >> 3;
+
+					if (nbytes > 0) {
+						int i;
+
+						if (base == 0 && !inv) {
+							memcpy(dp, sp, (size_t)nbytes);
+						} else if (base == 0) {
+							for (i = 0; i < nbytes; i++)
+								dp[i] = (uint8_t)~sp[i];
+						} else if (base == 1) {
+							for (i = 0; i < nbytes; i++)
+								dp[i] |= inv ? (uint8_t)~sp[i] : sp[i];
+						} else if (base == 2) {
+							for (i = 0; i < nbytes; i++)
+								dp[i] ^= inv ? (uint8_t)~sp[i] : sp[i];
+						} else {
+							for (i = 0; i < nbytes; i++)
+								dp[i] &= (uint8_t)~(inv ? (uint8_t)~sp[i] : sp[i]);
+						}
+						srx += nbytes * 8;
+						drx += nbytes * 8;
+						rem -= nbytes * 8;
+					}
+				}
+			}
+			while (rem-- > 0) {
+				int bit = ((srow[srx >> 3] >>
+					    (7 - (srx & 7))) & 1) ^ inv;
+				uint8_t mask = (uint8_t)(1u << (7 - (drx & 7)));
+				uint8_t *db = drow + (drx >> 3);
+
+				if (base == 0) {
+					if (bit) *db |= mask;
+					else *db &= (uint8_t)~mask;
+				} else if (bit) {
+					if (base == 1) *db |= mask;
+					else if (base == 2) *db ^= mask;
+					else *db &= (uint8_t)~mask;
+				}
+				srx++;
+				drx++;
+			}
+		}
+		return;
+	}
 	for (y = clip.y; y < clip.y + clip.h; y++) {
 		int sy = src_r.y + (int)((long long)(y - dst_r.y) * src_r.h / dst_r.h);
 		int ry = sy - src_bounds.y;
@@ -259,7 +369,7 @@ static void bm1_copybits(MacVM *vm, const OffBM *dst, S8Rect dst_r,
 				continue;
 			bit = (src_bits[ry * src_rb + (rx >> 3)] >>
 			       (7 - (rx & 7))) & 1;
-			bm1_apply_bit(vm, dst, x, y, bit, mode & 7);
+			bm1_apply_bit(vm, dst, x, y, bit, m);
 		}
 	}
 }
@@ -1325,16 +1435,20 @@ void vm_pump_events(MacVM *vm, int timeout_ms)
 {
 	S8Event ev;
 	MacEvent me;
+	uint32_t now;
 	int n = 0;
 
 	if (vm->headless)
 		return;
 	s8_update();
+	now = timeout_ms > 0 ? vm_ticks_refresh(vm) : vm_ticks_fast(vm);
 	while (n < 32 && !vm->cpu.halted && s8_next_event(&ev, timeout_ms)) {
+		if (timeout_ms > 0)
+			now = vm_ticks_refresh(vm);
 		timeout_ms = 0;
 		n++;
 		memset(&me, 0, sizeof(me));
-		me.when = vm_ticks();
+		me.when = now;
 		me.h = vm->mouse_gx;
 		me.v = vm->mouse_gy;
 		vm->cur_mods = s8_mods_to_mac(ev.mods);
@@ -1391,7 +1505,7 @@ void vm_pump_events(MacVM *vm, int timeout_ms)
 			 * schedule a matching keyUp 6 ticks (~100ms) later so classic
 			 * games using GetOSEvent(keyUpMask) release the held action. */
 			vm->pending_keyup_msg = me.message;
-			vm->pending_keyup_tick = vm_ticks() + 6u;
+			vm->pending_keyup_tick = now + 6u;
 			break;
 		}
 		case S8_EV_MENU:
@@ -1456,6 +1570,13 @@ void vm_pump_events(MacVM *vm, int timeout_ms)
 				vm->cpu.exit_code = 0;
 			}
 			break;
+		case S8_EV_SOUND: {
+			const S8SoundCfg *sc = s8_sound();
+
+			vm->sound_vol = sc->muted ? 0 : sc->volume;
+			vm_wr8(vm, LM_SDVOLUME, vm->sound_vol);
+			break;
+		}
 		case S8_EV_APP:
 			if (ev.what == S8_AE_QUIT) {
 				vm->cpu.halted = 1;
@@ -1464,35 +1585,49 @@ void vm_pump_events(MacVM *vm, int timeout_ms)
 			break;
 		}
 	}
-	if (vm->pending_keyup_tick && vm_ticks() >= vm->pending_keyup_tick) {
+	if (timeout_ms > 0)
+		now = vm_ticks_refresh(vm);
+	if (vm->pending_keyup_tick && now >= vm->pending_keyup_tick) {
 		MacEvent ku;
 
 		memset(&ku, 0, sizeof(ku));
 		ku.what = 4;	/* keyUp */
 		ku.message = vm->pending_keyup_msg;
-		ku.when = vm_ticks();
+		ku.when = now;
 		ku.h = vm->mouse_gx;
 		ku.v = vm->mouse_gy;
 		ku.modifiers = vm->cur_mods;
 		vm->pending_keyup_tick = 0;
 		push_ev(vm, &ku);
 	}
-	vm_sync_lowmem(vm);
+	vm->last_pump_tick = now;
+	vm_sync_lowmem_at(vm, now);
 }
 
 /* ---- VBL Task Queue (_VInstall / _VRemove) ---- */
 
-void vm_run_vbls(MacVM *vm)
+static void vm_emit_pcm(MacVM *vm, const uint8_t *pcm, int count)
 {
-	uint32_t now;
+	if (!pcm || count <= 0)
+		return;
+	vm->sound_frames_sent++;
+	if (vm->sound_cb)
+		vm->sound_cb(pcm, count, vm->sound_cb_user);
+	else if (!vm->headless)
+		s8_sound_pcm(pcm, count);
+}
+
+static void vm_run_vbls_at(MacVM *vm, uint32_t now)
+{
 	int i;
 
 	if (vm->in_vbl || vm->cpu.halted)
 		return;
-	now = vm_ticks();
 	if (now == vm->last_vbl_tick)
 		return;
 	vm->last_vbl_tick = now;
+	vm->sound_wr_seen = 0;
+	vm->sound_wr_first = 0xFFFF;
 	vm->in_vbl = 1;
 	for (i = 0; i < MAC_MAX_VBLS && !vm->cpu.halted; i++) {
 		uint32_t ta = vm->vbls[i].task_addr;
@@ -1522,6 +1657,40 @@ void vm_run_vbls(MacVM *vm)
 		}
 	}
 	vm->in_vbl = 0;
+
+	/* Classic 128K/Plus/SE RealSound & direct SoundBase VBL audio:
+	 * 370 unsigned 8-bit PCM samples per 60.15 Hz VBL tick (= 22257 Hz)
+	 * written to the even bytes of MAC_SOUNDBUF. */
+	if (vm->sound_wr_seen) {
+		uint8_t pcm[370];
+		uint32_t start = vm->sound_wr_first < MAC_SOUNDBUF_BYTES
+					 ? vm->sound_wr_first
+					 : 0;
+		int loud = 0;
+
+		for (i = 0; i < 370; i++) {
+			uint32_t off = (start + (uint32_t)i * 2u) %
+				       MAC_SOUNDBUF_BYTES;
+			uint8_t s = vm->ram[MAC_SOUNDBUF + off];
+			int d = (int)s - 0x80;
+
+			pcm[i] = s;
+			if (d >= 2 || d <= -2)
+				loud = 1;
+		}
+		if (loud) {
+			vm->sound_tail_frames = 3;
+			vm_emit_pcm(vm, pcm, 370);
+		} else if (vm->sound_tail_frames > 0) {
+			vm->sound_tail_frames--;
+			vm_emit_pcm(vm, pcm, 370);
+		}
+	}
+}
+
+void vm_run_vbls(MacVM *vm)
+{
+	vm_run_vbls_at(vm, vm_ticks_refresh(vm));
 }
 
 /* ---- Synthetic 1-bit Main GDevice (_GetMainDevice) ---- */
@@ -2265,11 +2434,15 @@ static void exec_os_trap(MacVM *vm, uint16_t op)
 	case 0x31: /* _GetOSEvent: D0.W=mask, A0=evPtr -> D0.W=0(found)/-1(none) */ {
 		uint16_t mask = (uint16_t)(c->d[0] & 0xFFFFu);
 		uint32_t ev_p = c->a[0];
+		uint32_t now = vm_ticks_fast(vm);
 		int idx, found = -1;
 		MacEvent me;
 
-		vm_run_vbls(vm);
-		vm_pump_events(vm, 0);
+		if (now != vm->last_vbl_tick)
+			vm_run_vbls_at(vm, now);
+		if (now != vm->last_pump_tick ||
+		    (uint32_t)(vm->step_count - vm->last_osev_step) >= 512u)
+			vm_pump_events(vm, 0);
 		for (idx = vm->ev_head; idx != vm->ev_tail;
 		     idx = (idx + 1) % MAC_EVQ_SIZE) {
 			if (mask & (1u << vm->evq[idx].what)) {
@@ -2278,15 +2451,28 @@ static void exec_os_trap(MacVM *vm, uint16_t op)
 			}
 		}
 		if (found < 0 && !vm->headless) {
-			vm_pump_events(vm, 8);
-			for (idx = vm->ev_head; idx != vm->ev_tail;
-			     idx = (idx + 1) % MAC_EVQ_SIZE) {
-				if (mask & (1u << vm->evq[idx].what)) {
-					found = idx;
-					break;
+			if ((uint32_t)(vm->step_count - vm->last_osev_step) <
+			    512u) {
+				if (++vm->osev_spins >= 8) {
+					vm->osev_spins = 0;
+					vm_pump_events(vm, 8);
+					for (idx = vm->ev_head;
+					     idx != vm->ev_tail;
+					     idx = (idx + 1) % MAC_EVQ_SIZE) {
+						if (mask &
+						    (1u << vm->evq[idx].what)) {
+							found = idx;
+							break;
+						}
+					}
 				}
+			} else {
+				vm->osev_spins = 0;
 			}
+		} else {
+			vm->osev_spins = 0;
 		}
+		vm->last_osev_step = vm->step_count;
 		if (found >= 0) {
 			me = vm->evq[found];
 			if (num == 0x31) {
@@ -2305,7 +2491,7 @@ static void exec_os_trap(MacVM *vm, uint16_t op)
 			return;
 		}
 		memset(&me, 0, sizeof(me));
-		me.when = vm_ticks();
+		me.when = now;
 		me.h = vm->mouse_gx;
 		me.v = vm->mouse_gy;
 		me.modifiers = vm->cur_mods;
@@ -2571,6 +2757,35 @@ static void exec_os_trap(MacVM *vm, uint16_t op)
 		uint32_t req = vm_rd32(vm, pb + 36);
 		ssize_t n;
 
+		/* Classic .Sound driver (refNum -4): Free-Form Synthesizer. */
+		if (ref == -4 && buf + req <= vm->ram_size) {
+			if (req > 6 && vm_rd16(vm, buf) == 0 &&
+			    (vm_rd8(vm, LM_SDVOLUME) & 7) != 0) {
+				uint32_t step = vm_rd32(vm, buf + 2);
+				uint32_t nsrc = req - 6;
+				const uint8_t *src = vm->ram + buf + 6;
+				uint8_t out[S8_SOUND_PCM_MAX];
+				uint64_t acc = 0;
+				int out_n = 0;
+
+				if (step == 0)
+					step = 0x00010000u;
+				while ((acc >> 16) < nsrc) {
+					out[out_n++] = src[acc >> 16];
+					if (out_n == S8_SOUND_PCM_MAX) {
+						vm_emit_pcm(vm, out, out_n);
+						out_n = 0;
+					}
+					acc += step;
+				}
+				if (out_n > 0)
+					vm_emit_pcm(vm, out, out_n);
+			}
+			vm_wr32(vm, pb + 40, req);
+			vm_wr16(vm, pb + 16, 0);
+			c->d[0] = 0;
+			return;
+		}
 		if (ref < 1 || ref >= MAC_MAX_FILES || !vm->open_fds[ref] ||
 		    buf + req > vm->ram_size) {
 			c->d[0] = (uint32_t)(int32_t)rfNumErr;
@@ -2587,8 +2802,21 @@ static void exec_os_trap(MacVM *vm, uint16_t op)
 	case 0x17: /* _Eject */ {
 		uint32_t pb = c->a[0];
 
-		if (pb)
+		if (pb) {
+			if (num == 0x04) {
+				int16_t ref = (int16_t)vm_rd16(vm, pb + 24);
+				int16_t cs = (int16_t)vm_rd16(vm, pb + 26);
+
+				if (ref == -4 && cs == 2) {
+					uint8_t vol = (uint8_t)(
+						vm_rd16(vm, pb + 28) & 7);
+
+					vm->sound_vol = vol;
+					vm_wr8(vm, LM_SDVOLUME, vol);
+				}
+			}
 			vm_wr16(vm, pb + 16, 0);
+		}
 		c->d[0] = 0;
 		return;
 	}
@@ -2889,11 +3117,19 @@ void mac_trap(MacVM *vm, uint16_t op)
 	uint16_t trap;
 	int autopop = 0;
 
-	vm_sync_lowmem(vm);
+	{
+		uint32_t now = vm_ticks_fast(vm);
+
+		if (__builtin_expect(now != vm->last_sync_tick, 0)) {
+			vm->last_sync_tick = now;
+			vm_sync_lowmem_at(vm, now);
+		}
+	}
 
 	/* OS Traps: bit 11 == 0 (0xA000..0xA7FF). */
 	if (!(op & 0x0800u)) {
 		exec_os_trap(vm, op);
+		vm_wr16(vm, LM_MEMERR, (uint16_t)vm->mem_err);
 		return;
 	}
 
@@ -3679,7 +3915,14 @@ void mac_trap(MacVM *vm, uint16_t op)
 					s8_unclip(fs);
 					s8_invalidate(fmw->s8, fdr);
 				}
-				s8_update();
+				{
+					uint32_t t = vm_ticks_fast(vm);
+
+					if (t != vm->last_blit_tick) {
+						vm->last_blit_tick = t;
+						s8_update();
+					}
+				}
 			}
 		} else if (has_dst) {
 			/* Window S8Surface -> Offscreen 1-bpp. */
@@ -3700,17 +3943,21 @@ void mac_trap(MacVM *vm, uint16_t op)
 			}
 			if (ss && !s8_rect_empty(dr8) && !s8_rect_empty(sr8)) {
 				S8Rect clip = s8_rect_intersect(dr8, dbm.clip);
+				int unscaled = (sr8.w == dr8.w && sr8.h == dr8.h);
+				int ox = sr8.x - dr8.x, oy = sr8.y - dr8.y;
 				int x, y;
 
 				if (use_mask)
 					clip = s8_rect_intersect(clip, mask_rect);
 				for (y = clip.y; y < clip.y + clip.h; y++) {
-					int sy = sr8.y + (int)((long long)(y - dr8.y) * sr8.h / dr8.h);
+					int sy = unscaled ? (y + oy)
+						 : sr8.y + (int)((long long)(y - dr8.y) * sr8.h / dr8.h);
 
 					if (sy < 0 || sy >= ss->h)
 						continue;
 					for (x = clip.x; x < clip.x + clip.w; x++) {
-						int sx = sr8.x + (int)((long long)(x - dr8.x) * sr8.w / dr8.w);
+						int sx = unscaled ? (x + ox)
+							 : sr8.x + (int)((long long)(x - dr8.x) * sr8.w / dr8.w);
 						uint8_t pix;
 						int bit;
 
@@ -4090,7 +4337,7 @@ void mac_trap(MacVM *vm, uint16_t op)
 		ev_p = vm_pop32(vm);
 		mask = vm_pop16(vm);
 		memset(&me, 0, sizeof(me));
-		me.when = vm_ticks();
+		me.when = vm_ticks_fast(vm);
 		me.h = vm->mouse_gx;
 		me.v = vm->mouse_gy;
 		me.modifiers = vm->cur_mods;
@@ -4163,11 +4410,17 @@ void mac_trap(MacVM *vm, uint16_t op)
 		vm_pump_events(vm, 16);
 		ret_bool(vm, vm->mouse_down);
 		break;
-	case 0xA975: /* _TickCount() -> uint32 */
-		vm_run_vbls(vm);
-		vm_pump_events(vm, 0);
-		ret32(vm, vm_ticks());
+	case 0xA975: /* _TickCount() -> uint32 */ {
+		uint32_t now = vm_ticks_fast(vm);
+
+		if (now != vm->last_vbl_tick) {
+			vm_run_vbls_at(vm, now);
+			if (!vm->headless)
+				vm_pump_events(vm, 0);
+		}
+		ret32(vm, now);
 		break;
+	}
 	case 0xA976: /* _GetKeys(keyMap.L) */ {
 		uint32_t kp = vm_pop32(vm);
 
@@ -5229,6 +5482,8 @@ void mac_trap(MacVM *vm, uint16_t op)
 		return;
 	}
 
+	vm_wr16(vm, LM_RESERR, (uint16_t)vm->res_err);
+	vm_wr16(vm, LM_CURMAP, (uint16_t)vm->cur_res_file);
 	if (autopop)
 		vm->cpu.pc = vm_pop32(vm);
 }

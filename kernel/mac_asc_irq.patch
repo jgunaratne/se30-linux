@@ -1,0 +1,42 @@
+diff --git a/arch/m68k/mac/via.c b/arch/m68k/mac/via.c
+index b524144c1..e4b082c12 100644
+--- a/arch/m68k/mac/via.c
++++ b/arch/m68k/mac/via.c
+@@ -32,6 +32,7 @@
+ #include <linux/module.h>
+ #include <linux/irq.h>
+ 
++#include <asm/hwtest.h>
+ #include <asm/macintosh.h>
+ #include <asm/macints.h>
+ #include <asm/mac_via.h>
+@@ -478,6 +479,19 @@ static void via_nubus_irq(struct irq_desc *desc)
+ 	} while (events);
+ }
+ 
++#define MAC_ASC_FIFOIRQ_ADDR	0x50F14804
++
++static void via_asc_irq(struct irq_desc *desc)
++{
++	/*
++	 * On Quadra Macs using the alternate interrupt mapping, the ASC/EASC
++	 * is routed directly to CPU autovector level 5 rather than VIA2 CB1.
++	 * Read ASC_FIFOIRQ to acknowledge and lower the line so a userspace
++	 * FIFO underflow or overflow cannot trigger an unhandled IRQ storm.
++	 */
++	(void)*(volatile __u8 *)MAC_ASC_FIFOIRQ_ADDR;
++}
++
+ /*
+  * Register the interrupt dispatchers for VIA or RBV machines only.
+  */
+@@ -487,6 +501,9 @@ void __init via_register_interrupts(void)
+ 	if (via_alt_mapping) {
+ 		/* software interrupt */
+ 		irq_set_chained_handler(IRQ_AUTO_1, via1_irq);
++		/* Apple Sound Chip / EASC */
++		if (hwreg_present((void *)MAC_ASC_FIFOIRQ_ADDR))
++			irq_set_chained_handler(IRQ_AUTO_5, via_asc_irq);
+ 		/* via1 interrupt */
+ 		irq_set_chained_handler(IRQ_AUTO_6, via1_irq);
+ 	} else {

@@ -8,6 +8,7 @@
 #
 # Install as arch/m68k/configs/mac_se30_defconfig (scripts/build-kernel.sh does).
 CONFIG_LOCALVERSION="-se30"
+# CONFIG_LOCALVERSION_AUTO is not set
 CONFIG_DEFAULT_HOSTNAME="se30"
 CONFIG_LOG_BUF_SHIFT=14
 CONFIG_BLK_DEV_INITRD=y

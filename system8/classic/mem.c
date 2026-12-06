@@ -11,7 +11,19 @@ uint32_t vm_ticks(void)
 	struct timespec ts;
 
 	clock_gettime(CLOCK_MONOTONIC, &ts);
-	return (uint32_t)(ts.tv_sec * 60 + ts.tv_nsec * 60 / 1000000000LL);
+	/* Keep sub-second math in 32-bit unsigned microsecond units so 32-bit
+	 * m68k `long` (tv_nsec * 60) never overflows at 35.8 ms. */
+	return (uint32_t)ts.tv_sec * 60u +
+	       (((uint32_t)ts.tv_nsec / 1000u) * 60u) / 1000000u;
+}
+
+uint32_t vm_ticks_refresh(MacVM *vm)
+{
+	uint32_t t = vm_ticks();
+
+	vm->cached_ticks = t;
+	vm->last_clk_step = vm->step_count;
+	return t;
 }
 
 void vm_init_lowmem_defaults(MacVM *vm)
@@ -32,6 +44,8 @@ void vm_init_lowmem_defaults(MacVM *vm)
 	vm_wr16(vm, LM_ROM85, 0x3FFF);		/* Color QuickDraw / 128K+ ROM */
 	vm_wr32(vm, LM_ROMBASE, MAC_ROM_STUB);
 	vm_wr32(vm, LM_LO3BYTES, 0x00FFFFFFu);
+	memset(vm->ram + MAC_SOUNDBUF, 0x80, MAC_SOUNDBUF_BYTES);
+	vm_wr8(vm, LM_SDVOLUME, vm->sound_vol);
 	vm_wr32(vm, LM_SOUNDBASE, MAC_SOUNDBUF);
 	vm_wr32(vm, LM_VIA, MAC_STUB_BASE + 0x200u);
 	vm_wr16(vm, LM_SYSEVTMASK, 0xFFFF);
@@ -58,9 +72,11 @@ int vm_init(MacVM *vm, uint32_t ram_bytes)
 	if (!vm->ram)
 		return -1;
 	vm->ram_size = ram_bytes;
+	vm->ram_limit = ram_bytes >= 4u ? ram_bytes - 4u : 0;
 	vm->heap_start = MAC_HEAP_BASE;
 	vm->heap_end = ram_bytes - 0x10000u;	/* leave 64 KB for stack + A5 */
 	vm->sys_ver = S8_CLASSIC_SYS_755;
+	vm->sound_vol = S8_SOUND_VOL_DEFAULT;
 	vm->rand_seed = 1;
 	vm_init_lowmem_defaults(vm);
 	return 0;
@@ -83,14 +99,20 @@ void vm_free(MacVM *vm)
 	vm->ram_size = 0;
 }
 
-void vm_sync_lowmem(MacVM *vm)
+void vm_sync_lowmem_at(MacVM *vm, uint32_t ticks)
 {
-	uint32_t mac_secs = (uint32_t)((uint64_t)time(0) + 2082844800ULL);
 	uint32_t pt = ((uint32_t)(uint16_t)vm->mouse_gy << 16) |
 		      (uint16_t)vm->mouse_gx;
 
-	vm_wr32(vm, LM_TICKS, vm_ticks());
-	vm_wr32(vm, LM_TIME, mac_secs);
+	if (!vm->cached_mac_secs ||
+	    (uint32_t)(ticks - vm->last_time_tick) >= 60u) {
+		vm->cached_mac_secs =
+			(uint32_t)((uint64_t)time(0) + 2082844800ULL);
+		vm->last_time_tick = ticks;
+	}
+	vm->last_sync_tick = ticks;
+	vm_wr32(vm, LM_TICKS, ticks);
+	vm_wr32(vm, LM_TIME, vm->cached_mac_secs);
 	vm_wr16(vm, LM_MEMERR, (uint16_t)vm->mem_err);
 	vm_wr16(vm, LM_RESERR, (uint16_t)vm->res_err);
 	vm_wr32(vm, LM_HEAPEND, vm->heap_end);
@@ -100,62 +122,14 @@ void vm_sync_lowmem(MacVM *vm)
 	vm_wr32(vm, LM_MTEMP, pt);
 	vm_wr32(vm, LM_RAWMOUSE, pt);
 	vm_wr32(vm, LM_MOUSE, pt);
-	vm_write_bytes(vm, LM_KEYMAP, vm->key_map, 16);
+	memcpy(vm->ram + LM_KEYMAP, vm->key_map, 16);
 	if (vm->a5_addr)
 		vm_wr32(vm, LM_CURRENTA5, vm->a5_addr);
 }
 
-/* Strip Classic 24-bit Handle flag bits when an address exceeds RAM size. */
-uint32_t vm_norm_addr(const MacVM *vm, uint32_t addr)
+void vm_sync_lowmem(MacVM *vm)
 {
-	if (addr < vm->ram_size)
-		return addr;
-	if ((addr & 0x00FFFFFFu) < vm->ram_size)
-		return addr & 0x00FFFFFFu;
-	return addr;
-}
-
-uint8_t vm_rd8(const MacVM *vm, uint32_t addr)
-{
-	addr = vm_norm_addr(vm, addr);
-	return addr < vm->ram_size ? vm->ram[addr] : 0;
-}
-
-uint16_t vm_rd16(const MacVM *vm, uint32_t addr)
-{
-	addr = vm_norm_addr(vm, addr);
-	if (addr + 2u > vm->ram_size)
-		return 0;
-	return s8_be16(vm->ram + addr);
-}
-
-uint32_t vm_rd32(const MacVM *vm, uint32_t addr)
-{
-	addr = vm_norm_addr(vm, addr);
-	if (addr + 4u > vm->ram_size)
-		return 0;
-	return s8_be32(vm->ram + addr);
-}
-
-void vm_wr8(MacVM *vm, uint32_t addr, uint8_t v)
-{
-	addr = vm_norm_addr(vm, addr);
-	if (addr < vm->ram_size)
-		vm->ram[addr] = v;
-}
-
-void vm_wr16(MacVM *vm, uint32_t addr, uint16_t v)
-{
-	addr = vm_norm_addr(vm, addr);
-	if (addr + 2u <= vm->ram_size)
-		s8_put_be16(vm->ram + addr, v);
-}
-
-void vm_wr32(MacVM *vm, uint32_t addr, uint32_t v)
-{
-	addr = vm_norm_addr(vm, addr);
-	if (addr + 4u <= vm->ram_size)
-		s8_put_be32(vm->ram + addr, v);
+	vm_sync_lowmem_at(vm, vm_ticks_refresh(vm));
 }
 
 void vm_read_bytes(const MacVM *vm, uint32_t addr, void *dst, uint32_t len)
@@ -233,34 +207,6 @@ void vm_wr_rect(MacVM *vm, uint32_t addr, int16_t t, int16_t l,
 	vm_wr16(vm, addr + 2, (uint16_t)l);
 	vm_wr16(vm, addr + 4, (uint16_t)b);
 	vm_wr16(vm, addr + 6, (uint16_t)r);
-}
-
-void vm_push16(MacVM *vm, uint16_t v)
-{
-	vm->cpu.a[7] -= 2;
-	vm_wr16(vm, vm->cpu.a[7], v);
-}
-
-void vm_push32(MacVM *vm, uint32_t v)
-{
-	vm->cpu.a[7] -= 4;
-	vm_wr32(vm, vm->cpu.a[7], v);
-}
-
-uint16_t vm_pop16(MacVM *vm)
-{
-	uint16_t v = vm_rd16(vm, vm->cpu.a[7]);
-
-	vm->cpu.a[7] += 2;
-	return v;
-}
-
-uint32_t vm_pop32(MacVM *vm)
-{
-	uint32_t v = vm_rd32(vm, vm->cpu.a[7]);
-
-	vm->cpu.a[7] += 4;
-	return v;
 }
 
 /* ---- Guest Heap Allocator ---- */

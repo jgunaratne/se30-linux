@@ -106,7 +106,8 @@ static uint32_t mac_ticks(void)
 	struct timespec ts;
 
 	clock_gettime(CLOCK_MONOTONIC, &ts);
-	return (uint32_t)(ts.tv_sec * 60 + ts.tv_nsec * 60 / 1000000000LL);
+	return (uint32_t)ts.tv_sec * 60u +
+	       (((uint32_t)ts.tv_nsec / 1000u) * 60u) / 1000000u;
 }
 
 static void noop_draw(S8Window *w, S8Surface *s, S8Rect dirty)

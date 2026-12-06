@@ -327,13 +327,18 @@ control panel does that on a screen that could do more.
 
 The window server drives the Macintosh Apple Sound Chip (ASC on the SE/30 and
 its relatives; Enhanced ASC on QEMU's Quadra 800) directly via `/dev/mem` from
-a dedicated worker process so alert playback never stalls window painting.
+a dedicated worker process so playback never stalls window painting.
 Alert sounds live as 22,257 Hz 8-bit unsigned mono WAV files in
 `System Folder/Sounds/` (generated with `scripts/generate-sounds.sh` via the
 ElevenLabs Sound Effects API; users can drop additional WAV files there as
 well). The **Sound** control panel sets the 0–7 speaker volume, Mute toggle,
-and alert sound (`System Folder/Preferences/Sound`). When muted or without
-audio hardware, alerts fall back to flashing the menu bar.
+and alert sound (`System Folder/Preferences/Sound`). Classic 68k apps also
+stream 22,257 Hz PCM through the same engine via `SoundBase` VBL audio (such as
+RealSound) and the `.Sound` driver's Free-Form Synthesizer, honoring the shared
+volume control. On Quadra-class Macs (including QEMU's Quadra 800),
+`kernel/mac_asc_irq.patch` registers a minimal `IRQ_AUTO_5` acknowledge handler
+so FIFO underflows during disk I/O never stall the machine. When muted or
+without audio hardware, alerts fall back to flashing the menu bar.
 
 ### The back door
 

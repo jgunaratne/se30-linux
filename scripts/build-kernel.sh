@@ -51,13 +51,21 @@ case $SYSTEM in
 esac
 CROSS=${CROSS:-$KCROSS}
 MAKE=(make -C "$SRC" O="$O" ARCH=m68k CROSS_COMPILE="$CROSS")
-# The Basilisk II kernel's tree is one we change, which the kernel would
-# name "-dirty" in its version. Name it after what it is instead.
-[ $SYSTEM != basilisk ] || MAKE+=(LOCALVERSION=-basilisk)
+# Pass LOCALVERSION explicitly so patched trees do not acquire a "+"/"-dirty"
+# suffix in uname -r.
+if [ $SYSTEM = basilisk ]; then
+  MAKE+=(LOCALVERSION=-basilisk)
+else
+  MAKE+=(LOCALVERSION=)
+fi
 [ -f "$SRC/Makefile" ] || { echo "no kernel source at $SRC (run scripts/fetch-sources.sh)"; exit 1; }
 mkdir -p "$O"
 
-if [ $SYSTEM = basilisk ]; then
+if [ $SYSTEM = se30 ] || [ $SYSTEM = system8 ]; then
+  if ! git -C "$SRC" apply --reverse --check "$PROJ/kernel/mac_asc_irq.patch" 2>/dev/null; then
+    git -C "$SRC" apply "$PROJ/kernel/mac_asc_irq.patch"
+  fi
+elif [ $SYSTEM = basilisk ]; then
   # The platform: new files, copied in, and a patch to the files that have
   # to know about it, applied unless it already is.
   cp -a "$PROJ/kernel/basilisk/overlay/." "$SRC/"

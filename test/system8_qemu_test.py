@@ -430,7 +430,10 @@ def color_run(checks: emulators.Checks) -> None:
 
 def rom_run(checks: emulators.Checks, rom: str) -> None:
   """From the ROM, through the boot loader, with an SE/30's 8 MB."""
-  with emulators.Qemu(disk_args(), rom=rom, mem="8M",
+  rom_wav = LOGS / "system8-qemu-rom-audio.wav"
+  rom_wav.unlink(missing_ok=True)
+  with emulators.Qemu(disk_args() + ["-audio", f"wav,id=snd0,path={rom_wav}"],
+                      rom=rom, mem="8M",
                       log_path=LOGS / "system8-qemu-rom-serial.log") as qemu:
     con = qemu.console
     s8 = start(qemu, checks, "ROM, 8 MB")
@@ -443,6 +446,14 @@ def rom_run(checks: emulators.Checks, rom: str) -> None:
                   "Deferring console take-over" in fbcon_log and
                   "Taking over console" not in fbcon_log,
                   " / ".join(fbcon_log.splitlines()))
+    # Verify EASC playback survives Quadra 800 ROM boot (ROM startup chime
+    # leaves EASC extended mode + IRQ enabled unless reset by sound.c).
+    con.run("s8ctl sound play Boing")
+    time.sleep(0.5)
+    con.run("s8ctl sound play Marimba")
+    time.sleep(0.6)
+    rom_snd = system8.fields(s8.ctl("sound"))
+    rom_dmesg, _ = con.run("dmesg | grep -c 'unexpected interrupt' || true")
     s8.click(*s8.desktop_icon(0), times=2)
     disk = s8.window("Macintosh HD")
     s8.click(*s8.icon_in(disk, guest_names(qemu, "/"), "Read Me"),
@@ -460,6 +471,19 @@ def rom_run(checks: emulators.Checks, rom: str) -> None:
                   s8.window("Read Me") is not None and available > 1024,
                   f"{available} kB available; picture in "
                   f"{LOGS}/system8-qemu-rom.png")
+    try:
+      qemu.monitor.command("quit")
+      qemu._proc.wait(5)
+    except (OSError, subprocess.TimeoutExpired):
+      pass
+  rom_frames = 0
+  if rom_wav.exists() and rom_wav.stat().st_size > 44:
+    rom_frames = (rom_wav.stat().st_size - 44) // 4
+  checks.record("ROM boot: EASC sound plays without IRQ 116 hang",
+                rom_snd.get("plays") == "2" and rom_dmesg.strip() == "0" and
+                rom_frames > 4000,
+                f"plays={rom_snd.get('plays')} irq_err={rom_dmesg.strip()} "
+                f"frames={rom_frames}")
 
 
 def depth_run(checks: emulators.Checks, depth: int, what: str) -> None:

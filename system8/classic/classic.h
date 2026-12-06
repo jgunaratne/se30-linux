@@ -30,6 +30,7 @@
 #define MAC_ROM_STUB		0x00006040u	/* synthetic 128K+ ROM header */
 #define MAC_SCRATCH_BASE	0x00006100u
 #define MAC_SOUNDBUF		0x00006400u	/* 1 KB scratch sound buffer */
+#define MAC_SOUNDBUF_BYTES	740u		/* 370 samples/VBL (even bytes) */
 #define MAC_HEAP_BASE		0x00008000u
 
 /* Key Classic Mac OS Low-Memory Global addresses. */
@@ -44,6 +45,7 @@
 #define LM_VIA			0x01D4u
 #define LM_TIME			0x020Cu
 #define LM_MEMERR		0x0220u
+#define LM_SDVOLUME		0x0260u
 #define LM_SOUNDBASE		0x0266u
 #define LM_ROM85		0x028Eu
 #define LM_APPLZONE		0x02AAu
@@ -264,6 +266,7 @@ typedef struct MacVM {
 	Cpu68k cpu;
 	uint8_t *ram;
 	uint32_t ram_size;
+	uint32_t ram_limit;		/* ram_size >= 4 ? ram_size - 4 : 0 */
 	uint32_t heap_start;
 	uint32_t heap_end;
 	uint32_t a5_addr;
@@ -300,7 +303,26 @@ typedef struct MacVM {
 	MacTE tes[MAC_MAX_TES];
 	MacVBL vbls[MAC_MAX_VBLS];
 	uint32_t last_vbl_tick;
+	uint32_t last_blit_tick;
+	uint32_t last_pump_tick;
+	uint32_t last_sync_tick;
+	uint32_t step_count;
+	uint32_t last_clk_step;
+	uint32_t cached_ticks;
+	uint32_t last_time_tick;
+	uint32_t cached_mac_secs;
+	uint32_t last_osev_step;
+	int osev_spins;
 	int in_vbl;
+
+	/* Classic sound state (SdVolume + SoundBase 370-sample/VBL buffer). */
+	uint8_t sound_vol;		/* 0..7, synced with System 8 prefs */
+	int sound_wr_seen;		/* SoundBase written during VBL tick */
+	uint16_t sound_wr_first;	/* first even offset written */
+	int sound_tail_frames;		/* trailing silent frames after audio */
+	uint32_t sound_frames_sent;	/* count of PCM frames emitted */
+	void (*sound_cb)(const uint8_t *pcm, int count, void *user);
+	void *sound_cb_user;
 
 	/* Event queue & synthesized S8->Mac bridge state. */
 	MacEvent evq[MAC_EVQ_SIZE];
@@ -333,15 +355,122 @@ typedef struct MacVM {
 int vm_init(MacVM *vm, uint32_t ram_bytes);
 void vm_free(MacVM *vm);
 uint32_t vm_ticks(void);
+uint32_t vm_ticks_refresh(MacVM *vm);
+void vm_sync_lowmem_at(MacVM *vm, uint32_t ticks);
 void vm_sync_lowmem(MacVM *vm);
 
-uint32_t vm_norm_addr(const MacVM *vm, uint32_t addr);
-uint8_t vm_rd8(const MacVM *vm, uint32_t addr);
-uint16_t vm_rd16(const MacVM *vm, uint32_t addr);
-uint32_t vm_rd32(const MacVM *vm, uint32_t addr);
-void vm_wr8(MacVM *vm, uint32_t addr, uint8_t v);
-void vm_wr16(MacVM *vm, uint32_t addr, uint16_t v);
-void vm_wr32(MacVM *vm, uint32_t addr, uint32_t v);
+static inline uint32_t vm_ticks_fast(MacVM *vm)
+{
+	if (__builtin_expect(
+		    vm->cached_ticks != 0 &&
+			    (uint32_t)(vm->step_count - vm->last_clk_step) <
+				    2048u,
+		    1))
+		return vm->cached_ticks;
+	return vm_ticks_refresh(vm);
+}
+
+/* Strip Classic 24-bit Handle flag bits when an address exceeds RAM size. */
+static inline uint32_t vm_norm_addr(const MacVM *vm, uint32_t addr)
+{
+	if (__builtin_expect(addr < vm->ram_size, 1))
+		return addr;
+	if ((addr & 0x00FFFFFFu) < vm->ram_size)
+		return addr & 0x00FFFFFFu;
+	return addr;
+}
+
+static inline uint8_t vm_rd8(const MacVM *vm, uint32_t addr)
+{
+	if (__builtin_expect(addr < vm->ram_size, 1))
+		return vm->ram[addr];
+	addr = vm_norm_addr(vm, addr);
+	return addr < vm->ram_size ? vm->ram[addr] : 0;
+}
+
+static inline uint16_t vm_rd16(const MacVM *vm, uint32_t addr)
+{
+	if (__builtin_expect(addr <= vm->ram_limit, 1))
+		return s8_be16(vm->ram + addr);
+	addr = vm_norm_addr(vm, addr);
+	if (vm->ram_size < 2u || addr > vm->ram_size - 2u)
+		return 0;
+	return s8_be16(vm->ram + addr);
+}
+
+static inline uint32_t vm_rd32(const MacVM *vm, uint32_t addr)
+{
+	if (__builtin_expect(addr <= vm->ram_limit, 1))
+		return s8_be32(vm->ram + addr);
+	addr = vm_norm_addr(vm, addr);
+	if (vm->ram_size < 4u || addr > vm->ram_size - 4u)
+		return 0;
+	return s8_be32(vm->ram + addr);
+}
+
+static inline void vm_note_sound_write(MacVM *vm, uint32_t addr, uint32_t len)
+{
+	if (addr + len <= MAC_SOUNDBUF ||
+	    addr >= MAC_SOUNDBUF + MAC_SOUNDBUF_BYTES)
+		return;
+	if (len == 1 && (addr & 1u))
+		return;
+	if (!vm->sound_wr_seen) {
+		uint32_t off = addr >= MAC_SOUNDBUF ? addr - MAC_SOUNDBUF : 0;
+
+		vm->sound_wr_seen = 1;
+		vm->sound_wr_first = (uint16_t)(off & ~3u);
+	}
+}
+
+static inline void vm_wr8(MacVM *vm, uint32_t addr, uint8_t v)
+{
+	if (__builtin_expect(addr < vm->ram_size, 1)) {
+		vm->ram[addr] = v;
+		if (__builtin_expect(vm->in_vbl, 0))
+			vm_note_sound_write(vm, addr, 1);
+		return;
+	}
+	addr = vm_norm_addr(vm, addr);
+	if (addr < vm->ram_size) {
+		vm->ram[addr] = v;
+		if (__builtin_expect(vm->in_vbl, 0))
+			vm_note_sound_write(vm, addr, 1);
+	}
+}
+
+static inline void vm_wr16(MacVM *vm, uint32_t addr, uint16_t v)
+{
+	if (__builtin_expect(addr <= vm->ram_limit, 1)) {
+		s8_put_be16(vm->ram + addr, v);
+		if (__builtin_expect(vm->in_vbl, 0))
+			vm_note_sound_write(vm, addr, 2);
+		return;
+	}
+	addr = vm_norm_addr(vm, addr);
+	if (vm->ram_size >= 2u && addr <= vm->ram_size - 2u) {
+		s8_put_be16(vm->ram + addr, v);
+		if (__builtin_expect(vm->in_vbl, 0))
+			vm_note_sound_write(vm, addr, 2);
+	}
+}
+
+static inline void vm_wr32(MacVM *vm, uint32_t addr, uint32_t v)
+{
+	if (__builtin_expect(addr <= vm->ram_limit, 1)) {
+		s8_put_be32(vm->ram + addr, v);
+		if (__builtin_expect(vm->in_vbl, 0))
+			vm_note_sound_write(vm, addr, 4);
+		return;
+	}
+	addr = vm_norm_addr(vm, addr);
+	if (vm->ram_size >= 4u && addr <= vm->ram_size - 4u) {
+		s8_put_be32(vm->ram + addr, v);
+		if (__builtin_expect(vm->in_vbl, 0))
+			vm_note_sound_write(vm, addr, 4);
+	}
+}
+
 void vm_read_bytes(const MacVM *vm, uint32_t addr, void *dst, uint32_t len);
 void vm_write_bytes(MacVM *vm, uint32_t addr, const void *src, uint32_t len);
 void vm_read_pstr(const MacVM *vm, uint32_t addr, char *out, size_t room);
@@ -351,10 +480,33 @@ void vm_rd_rect(const MacVM *vm, uint32_t addr, int16_t *t, int16_t *l,
 void vm_wr_rect(MacVM *vm, uint32_t addr, int16_t t, int16_t l,
 		int16_t b, int16_t r);
 
-void vm_push16(MacVM *vm, uint16_t v);
-void vm_push32(MacVM *vm, uint32_t v);
-uint16_t vm_pop16(MacVM *vm);
-uint32_t vm_pop32(MacVM *vm);
+static inline void vm_push16(MacVM *vm, uint16_t v)
+{
+	vm->cpu.a[7] -= 2;
+	vm_wr16(vm, vm->cpu.a[7], v);
+}
+
+static inline void vm_push32(MacVM *vm, uint32_t v)
+{
+	vm->cpu.a[7] -= 4;
+	vm_wr32(vm, vm->cpu.a[7], v);
+}
+
+static inline uint16_t vm_pop16(MacVM *vm)
+{
+	uint16_t v = vm_rd16(vm, vm->cpu.a[7]);
+
+	vm->cpu.a[7] += 2;
+	return v;
+}
+
+static inline uint32_t vm_pop32(MacVM *vm)
+{
+	uint32_t v = vm_rd32(vm, vm->cpu.a[7]);
+
+	vm->cpu.a[7] += 4;
+	return v;
+}
 
 uint32_t vm_alloc_ptr(MacVM *vm, uint32_t size, int clear);
 void vm_free_ptr(MacVM *vm, uint32_t addr);

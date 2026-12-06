@@ -82,6 +82,12 @@ int main(int argc, char **argv)
 	}
 	vm.headless = headless;
 	vm.sys_ver = sys_ver;
+	if (!headless) {
+		const S8SoundCfg *sc = s8_sound();
+
+		vm.sound_vol = sc->muted ? 0 : sc->volume;
+		vm_wr8(&vm, LM_SDVOLUME, vm.sound_vol);
+	}
 
 	if (vm_open_app(&vm, app_path)) {
 		fprintf(stderr, "Classic: could not load %s\n", app_path);
@@ -92,9 +98,13 @@ int main(int argc, char **argv)
 	while (!vm.cpu.halted) {
 		cpu68k_run(&vm, 20000);
 		if (!vm.cpu.halted) {
-			vm_run_vbls(&vm);
-			if (!headless)
-				vm_pump_events(&vm, 0);
+			uint32_t now = vm_ticks_refresh(&vm);
+
+			if (now != vm.last_vbl_tick) {
+				vm_run_vbls(&vm);
+				if (!headless)
+					vm_pump_events(&vm, 0);
+			}
 		}
 	}
 	if (vm.cpu.fault[0])

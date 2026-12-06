@@ -3,9 +3,11 @@
  * Unit tests for the 68k CPU interpreter, guest Memory Manager, Resource Fork
  * parser, Segment Loader, and OS/Toolbox traps.
  */
+#define _POSIX_C_SOURCE 200809L
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 #include "classic.h"
 
@@ -402,6 +404,115 @@ static void test_classic_icon_extraction(void)
 	      out.small.pixels[0] == S8_BLACK);
 }
 
+typedef struct {
+	int calls;
+	int total_samples;
+	uint8_t first_sample;
+	uint8_t last_sample;
+} SoundCapture;
+
+static void capture_cb(const uint8_t *pcm, int count, void *user)
+{
+	SoundCapture *cap = user;
+
+	if (cap->calls == 0 && count > 0)
+		cap->first_sample = pcm[0];
+	if (count > 0)
+		cap->last_sample = pcm[count - 1];
+	cap->calls++;
+	cap->total_samples += count;
+}
+
+static void test_classic_sound_bridge(void)
+{
+	MacVM vm;
+	SoundCapture cap = { 0, 0, 0, 0 };
+	uint32_t pb, vbl, fn, ff;
+
+	assert(!vm_init(&vm, 256u * 1024u));
+	vm.cpu.a[7] = vm.ram_size - 0x1000u;
+	vm.headless = 1;
+	vm.sound_cb = capture_cb;
+	vm.sound_cb_user = &cap;
+
+	check("LM_SDVOLUME defaults to System 8 speaker volume (5)",
+	      vm_rd8(&vm, LM_SDVOLUME) == S8_SOUND_VOL_DEFAULT &&
+	      vm_rd8(&vm, MAC_SOUNDBUF) == 0x80);
+
+	/* _Control(-4, csCode=2, vol=3) updates LM_SDVOLUME. */
+	pb = vm_alloc_ptr(&vm, 64, 1);
+	vm_wr16(&vm, pb + 24, (uint16_t)-4);
+	vm_wr16(&vm, pb + 26, 2);
+	vm_wr16(&vm, pb + 28, 3);
+	vm.cpu.a[0] = pb;
+	mac_trap(&vm, 0xA204);
+	check("_Control(-4, 2, vol) updates LM_SDVOLUME to 3",
+	      vm.cpu.d[0] == 0 && vm_rd8(&vm, LM_SDVOLUME) == 3);
+
+	/* VBL SoundBase capture unwraps from first written offset (+80). */
+	fn = vm_alloc_ptr(&vm, 64, 1);
+	vm_wr16(&vm, fn + 0, 0x2278);	/* MOVEA.L (0x0266).W, A1 */
+	vm_wr16(&vm, fn + 2, 0x0266);
+	vm_wr16(&vm, fn + 4, 0x137C);	/* MOVE.B #0xC0, 82(A1) */
+	vm_wr16(&vm, fn + 6, 0x00C0);
+	vm_wr16(&vm, fn + 8, 0x0052);
+	vm_wr16(&vm, fn + 10, 0x137C);	/* MOVE.B #0xB0, 80(A1) */
+	vm_wr16(&vm, fn + 12, 0x00B0);
+	vm_wr16(&vm, fn + 14, 0x0050);
+	vm_wr16(&vm, fn + 16, 0x137C);	/* MOVE.B #0x40, 78(A1) */
+	vm_wr16(&vm, fn + 18, 0x0040);
+	vm_wr16(&vm, fn + 20, 0x004E);
+	vm_wr16(&vm, fn + 22, 0x4E75);	/* RTS */
+
+	vbl = vm_alloc_ptr(&vm, 32, 1);
+	vm_wr16(&vm, vbl + 4, 1);	/* vType */
+	vm_wr32(&vm, vbl + 6, fn);
+	vm_wr16(&vm, vbl + 10, 1);	/* vblCount = 1 */
+	vm.cpu.a[0] = vbl;
+	mac_trap(&vm, 0xA033);	/* _VInstall */
+	vm.last_vbl_tick = vm_ticks() - 1;
+	vm_run_vbls(&vm);
+	check("VBL SoundBase capture emits 370 wrapped PCM samples",
+	      cap.calls == 1 && cap.total_samples == 370 &&
+	      cap.first_sample == 0xB0 && cap.last_sample == 0x40);
+
+	/* .Sound driver _Write(refNum=-4) Free-Form Synthesizer emits PCM. */
+	ff = vm_alloc_ptr(&vm, 64, 1);
+	vm_wr16(&vm, ff + 0, 0);		/* ffMode */
+	vm_wr32(&vm, ff + 2, 0x00008000u);	/* 0.5x rate (11128 Hz -> 2x) */
+	vm_wr8(&vm, ff + 6, 0xE0);
+	vm_wr8(&vm, ff + 7, 0x20);
+	vm_wr16(&vm, pb + 24, (uint16_t)-4);
+	vm_wr32(&vm, pb + 32, ff);
+	vm_wr32(&vm, pb + 36, 8);
+	vm.cpu.a[0] = pb;
+	mac_trap(&vm, 0xA003);
+	check(".Sound _Write(ffMode) resamples and emits PCM",
+	      vm.cpu.d[0] == 0 && cap.calls == 2 &&
+	      cap.total_samples == 374 && cap.last_sample == 0x20);
+
+	vm_free(&vm);
+}
+
+static void test_vm_ticks_monotonic(void)
+{
+	struct timespec nap = { 0, 10000000L };	/* 10 ms */
+	uint32_t start = vm_ticks(), prev = start, cur = start;
+	int i, monotonic = 1;
+
+	/* Span > 100 ms so sub-second ticks advance smoothly past 35.8 ms
+	 * (where naive 32-bit `tv_nsec * 60` overflows on 32-bit m68k). */
+	for (i = 0; i < 12; i++) {
+		nanosleep(&nap, 0);
+		cur = vm_ticks();
+		if ((int32_t)(cur - prev) < 0)
+			monotonic = 0;
+		prev = cur;
+	}
+	check("vm_ticks advances monotonically at 60 Hz",
+	      monotonic && (cur - start) >= 5u && (cur - start) <= 20u);
+}
+
 int main(void)
 {
 	printf("Classic 68k CPU & Mac OS Toolbox unit tests:\n");
@@ -411,6 +522,8 @@ int main(void)
 	test_guest_memory_and_traps();
 	test_classic_game_traps();
 	test_classic_icon_extraction();
+	test_classic_sound_bridge();
+	test_vm_ticks_monotonic();
 	printf("%d checks passed\n", passed);
 	return 0;
 }

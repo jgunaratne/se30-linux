@@ -362,10 +362,106 @@ void s8_qd_copybits_1bpp(S8Surface *dst, S8Rect dst_r,
 {
 	S8Rect clip = s8_rect_intersect(dst_r, dst->clip);
 	int x, y;
+	int m = mode & 7;
 
 	if (s8_rect_empty(clip) || s8_rect_empty(src_r) || !src_bits ||
 	    src_rowbytes <= 0)
 		return;
+	/* Fast 1:1 unscaled path (avoids per-pixel 64-bit divisions on m68k). */
+	if (src_r.w == dst_r.w && src_r.h == dst_r.h) {
+		int dx_off = src_r.x - dst_r.x - src_bounds.x;
+		int dy_off = src_r.y - dst_r.y - src_bounds.y;
+		int x0 = clip.x, x1 = clip.x + clip.w;
+		int y0 = clip.y, y1 = clip.y + clip.h;
+		int max_rx = src_bounds.w;
+		int rb_px = src_rowbytes * 8;
+
+		if (max_rx > rb_px)
+			max_rx = rb_px;
+		if (x0 + dx_off < 0)
+			x0 = -dx_off;
+		if (x1 + dx_off > max_rx)
+			x1 = max_rx - dx_off;
+		if (y0 + dy_off < 0)
+			y0 = -dy_off;
+		if (y1 + dy_off > src_bounds.h)
+			y1 = src_bounds.h - dy_off;
+		if (x0 >= x1 || y0 >= y1)
+			return;
+		if ((m & 3) == 0) {
+			uint8_t c1 = (m & 4) ? bg : fg;
+			uint8_t c0 = (m & 4) ? fg : bg;
+
+			for (y = y0; y < y1; y++) {
+				const uint8_t *srow = src_bits +
+					(y + dy_off) * src_rowbytes;
+				uint8_t *dp = dst->pixels + y * dst->stride + x0;
+				int rx = x0 + dx_off;
+				int rem = x1 - x0;
+
+				while (rem > 0 && (rx & 7)) {
+					int bit = (srow[rx >> 3] >>
+						   (7 - (rx & 7))) & 1;
+					*dp++ = bit ? c1 : c0;
+					rx++;
+					rem--;
+				}
+				{
+					const uint8_t *sp = srow + (rx >> 3);
+
+					while (rem >= 8) {
+						uint8_t b = *sp++;
+
+						dp[0] = (b & 0x80u) ? c1 : c0;
+						dp[1] = (b & 0x40u) ? c1 : c0;
+						dp[2] = (b & 0x20u) ? c1 : c0;
+						dp[3] = (b & 0x10u) ? c1 : c0;
+						dp[4] = (b & 0x08u) ? c1 : c0;
+						dp[5] = (b & 0x04u) ? c1 : c0;
+						dp[6] = (b & 0x02u) ? c1 : c0;
+						dp[7] = (b & 0x01u) ? c1 : c0;
+						dp += 8;
+						rx += 8;
+						rem -= 8;
+					}
+				}
+				while (rem > 0) {
+					int bit = (srow[rx >> 3] >>
+						   (7 - (rx & 7))) & 1;
+					*dp++ = bit ? c1 : c0;
+					rx++;
+					rem--;
+				}
+			}
+			return;
+		}
+		for (y = y0; y < y1; y++) {
+			const uint8_t *srow = src_bits +
+				(y + dy_off) * src_rowbytes;
+			uint8_t *dp = dst->pixels + y * dst->stride + x0;
+			int rx = x0 + dx_off;
+			int rem = x1 - x0;
+			int inv = (m & 4) ? 1 : 0;
+			int base = m & 3;
+
+			while (rem-- > 0) {
+				int bit = ((srow[rx >> 3] >>
+					    (7 - (rx & 7))) & 1) ^ inv;
+
+				if (bit) {
+					if (base == 1)
+						*dp = fg;
+					else if (base == 2)
+						*dp = (*dp == bg) ? fg : bg;
+					else
+						*dp = bg;
+				}
+				dp++;
+				rx++;
+			}
+		}
+		return;
+	}
 	for (y = clip.y; y < clip.y + clip.h; y++) {
 		int sy = src_r.y + (int)((long long)(y - dst_r.y) * src_r.h / dst_r.h);
 		int ry = sy - src_bounds.y;
@@ -381,7 +477,7 @@ void s8_qd_copybits_1bpp(S8Surface *dst, S8Rect dst_r,
 				continue;
 			bit = (src_bits[ry * src_rowbytes + (rx >> 3)] >>
 			       (7 - (rx & 7))) & 1;
-			apply_bit(dst, x, y, bit, mode & 7, fg, bg);
+			apply_bit(dst, x, y, bit, m, fg, bg);
 		}
 	}
 }

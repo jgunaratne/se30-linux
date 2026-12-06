@@ -226,6 +226,7 @@ const char *sound_describe(void);
 void sound_rescan(void);
 void sound_list_send(Client *to);
 int sound_play(const char *name);	/* 1: audio played; 0: flash menu bar */
+void sound_pcm(const uint8_t *samples, int count);
 void sound_set(const S8SoundCfg *cfg, int action);
 int sound_status(char *out, int room);
 int sound_list_text(char *out, int room);

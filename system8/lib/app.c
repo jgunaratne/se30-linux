@@ -824,7 +824,8 @@ static int until(uint32_t when, uint32_t now)
 
 int s8_next_event(S8Event *ev, int timeout_ms)
 {
-	uint32_t start = now_ms();
+	uint32_t start = timeout_ms > 0 ? now_ms() : 0;
+	int zero_polled = 0;
 
 	for (;;) {
 		struct pollfd fds[MAX_WATCHES + 1];
@@ -852,10 +853,34 @@ int s8_next_event(S8Event *ev, int timeout_ms)
 		}
 		s8_update();
 
+		if (timeout_ms == 0) {
+			if (zero_polled)
+				return 0;
+			zero_polled = 1;
+			fds[n++] = (struct pollfd){ sock, POLLIN, 0 };
+			for (i = 0; i < nwatches; i++)
+				fds[n++] = (struct pollfd){
+					watches[i].fd, POLLIN, 0
+				};
+			if (poll(fds, n, 0) < 0 && errno != EINTR)
+				server_gone = 1;
+			for (i = nwatches; i > 0; i--)
+				if (i < n &&
+				    (fds[i].revents & (POLLIN | POLLHUP)) &&
+				    i - 1 < nwatches &&
+				    watches[i - 1].fd == fds[i].fd)
+					watches[i - 1].fn(fds[i].fd);
+			if (fds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
+				receive();
+				continue;
+			}
+			return 0;
+		}
+
 		now = now_ms();
 		wait = timeout_ms < 0 ? -1 :
 		       until(start + (uint32_t)timeout_ms, now);
-		if (timeout_ms >= 0 && wait == 0)
+		if (timeout_ms > 0 && wait == 0)
 			return 0;
 		if (idle_fn)
 			wait = sooner(wait, until(idle_next, now));
@@ -1151,6 +1176,29 @@ void s8_sound_play(const char *name)
 
 	snprintf(m.name, sizeof(m.name), "%s", name ? name : "");
 	post(&m, -1);
+}
+
+void s8_sound_pcm(const uint8_t *samples, int count)
+{
+	const size_t hdr_sz = offsetof(S8SoundPcm, samples);
+	S8SoundPcm m;
+	int off = 0;
+
+	if (!samples || count <= 0)
+		return;
+	while (off < count) {
+		int chunk = count - off;
+
+		if (chunk > S8_SOUND_PCM_MAX)
+			chunk = S8_SOUND_PCM_MAX;
+		m.hdr.type = S8_C_SOUND_PCM;
+		m.hdr.size = (uint16_t)(hdr_sz + (size_t)chunk);
+		m.count = (uint16_t)chunk;
+		m.pad = 0;
+		memcpy(m.samples, samples + off, (size_t)chunk);
+		post(&m, -1);
+		off += chunk;
+	}
 }
 
 void s8_shut_down(int how)

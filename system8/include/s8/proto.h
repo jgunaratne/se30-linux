@@ -18,7 +18,7 @@
 
 #include "s8/theme.h"
 
-#define S8_PROTO_VERSION	5
+#define S8_PROTO_VERSION	6
 #define S8_SOCKET_ENV		"S8_SOCKET"
 #define S8_SOCKET_DEFAULT	"/tmp/.system8"
 #define S8_MAX_MSG		8192
@@ -135,6 +135,7 @@ typedef struct {
 #define S8_SOUND_VOL_DEFAULT	5
 #define S8_SOUND_NAME_MAX	32
 #define S8_SOUNDS_MAX		24
+#define S8_SOUND_PCM_MAX	1024
 
 enum {
 	S8_SOUND_APPLY,		/* update volume / mute / alert sound */
@@ -178,6 +179,7 @@ enum {
 	S8_C_SOUND_SET,		/* S8SoundSet */
 	S8_C_SOUND_LIST,	/* S8Header alone; answered by S8_S_SOUND_LIST */
 	S8_C_SOUND_PLAY,	/* S8SoundPlay */
+	S8_C_SOUND_PCM,		/* S8SoundPcm: 22257 Hz 8-bit u8 mono PCM */
 };
 
 /* ---- from the server to a program ---- */
@@ -484,5 +486,12 @@ typedef struct {
 	uint16_t pad;
 	char names[S8_SOUNDS_MAX][S8_SOUND_NAME_MAX];
 } S8SoundList;
+
+typedef struct {
+	S8Header hdr;
+	uint16_t count;			/* 22257 Hz 8-bit unsigned mono PCM */
+	uint16_t pad;
+	uint8_t samples[S8_SOUND_PCM_MAX];
+} S8SoundPcm;
 
 #endif

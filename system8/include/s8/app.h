@@ -187,6 +187,7 @@ const S8SoundCfg *s8_sound(void);
 void s8_sound_set(const S8SoundCfg *cfg, int action);
 int s8_sound_list(S8SoundList *list);
 void s8_sound_play(const char *name);
+void s8_sound_pcm(const uint8_t *samples, int count);
 void s8_shut_down(int how);	/* S8_SHUT_DOWN or S8_RESTART */
 /* The programs that are running. Returns how many. */
 int s8_apps(S8Apps *apps);

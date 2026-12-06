@@ -85,8 +85,10 @@ toolchain took 12 minutes on a 64-core machine and needs 10 GB of disk while
 it builds; the finished tree is about 6 GB with both systems in it.
 
 The kernel is mackerel-linux at Linux 7.3.5 with a configuration of its own,
-[kernel/mac_se30_defconfig](kernel/mac_se30_defconfig), and no patches: the
-Macintosh support it uses is all in mainline. Userland is BusyBox 1.36.1
+[kernel/mac_se30_defconfig](kernel/mac_se30_defconfig), and one small patch
+([kernel/mac_asc_irq.patch](kernel/mac_asc_irq.patch)) acknowledging Quadra
+level-5 Apple Sound Chip interrupts so userspace audio cannot wedge Quadra-class
+machines or QEMU. The rest of the Macintosh support is all in mainline. Userland is BusyBox 1.36.1
 (137 applets) and Dropbear 2026.94 SSH (`ssh`/`dbclient`, `scp`,
 `dropbearkey`/`ssh-keygen`, and the `dropbear` server; Curve25519, Ed25519,
 ChaCha20-Poly1305 and AES-CTR), statically linked against musl with the same
