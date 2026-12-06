@@ -14,6 +14,7 @@
 #include <time.h>
 
 #include "s8/app.h"
+#include "s8/macbin.h"
 #include "assets.h"
 
 #define PATH_ROOM	1024
@@ -40,6 +41,7 @@ enum {
 	K_TEXT,
 	K_PAINT,		/* a picture: Paint's */
 	K_WRITE,		/* a document of Write's */
+	K_SHEETS,		/* a spreadsheet of Sheets's */
 	K_DOC,
 };
 
@@ -51,6 +53,7 @@ typedef struct {
 	long long size;
 	time_t mtime;
 	const S8Icon *icon, *small;
+	S8MacIcon *mac_icon;	/* owned custom Classic Mac icon, if any */
 	int selected;
 	S8Rect icon_r, name_r;	/* where it is drawn, before scrolling */
 } Item;

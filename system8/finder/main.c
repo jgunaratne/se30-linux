@@ -168,7 +168,8 @@ void open_item(View *v, Item *item)
 	/* The program that opens each kind of document. */
 	const char *opener = item->kind == K_TEXT ? "SimpleText" :
 			     item->kind == K_PAINT ? "Paint" :
-			     item->kind == K_WRITE ? "Write" : 0;
+			     item->kind == K_WRITE ? "Write" :
+			     item->kind == K_SHEETS ? "Sheets" : 0;
 
 	switch (item->kind) {
 	case K_FOLDER:
@@ -211,6 +212,7 @@ void open_item(View *v, Item *item)
 	case K_TEXT:
 	case K_PAINT:
 	case K_WRITE:
+	case K_SHEETS:
 		snprintf(app, sizeof(app), "%s/Applications/%s",
 			 strcmp(s8_root(), "/") ? s8_root() : "", opener);
 		if (access(app, X_OK)) {

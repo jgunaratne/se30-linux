@@ -42,9 +42,11 @@ What this does not cover: a 68030, or any hardware that is an SE/30's and
 not a Quadra's. Exit status is 0 only if every check passed.
 """
 
+import math
 import os
 import pathlib
 import re
+import subprocess
 import sys
 import time
 
@@ -99,7 +101,11 @@ def start(qemu: emulators.Qemu, checks: emulators.Checks,
 
 def color_run(checks: emulators.Checks) -> None:
   """Kernel loaded by QEMU, 256 colors: the main run."""
-  with emulators.Qemu(disk_args() + ["-g", "640x480x8"], kernel=str(KERNEL),
+  qemu_wav = LOGS / "system8-qemu-audio.wav"
+  qemu_wav.unlink(missing_ok=True)
+  with emulators.Qemu(disk_args() + ["-g", "640x480x8",
+                                     "-audio", f"wav,id=snd0,path={qemu_wav}"],
+                      kernel=str(KERNEL),
                       log_path=LOGS / "system8-qemu-serial.log") as qemu:
     con = qemu.console
     s8 = start(qemu, checks, "kernel")
@@ -260,6 +266,43 @@ def color_run(checks: emulators.Checks) -> None:
       checks.record("Write, started from the Finder, sets styled text and "
                     "saves Rich Text", False, "no window called untitled")
 
+    # Sheets, on the 68k build: numbers, formula and Currency format saved as
+    # SYLK and read back here.
+    s8.click(*s8.icon_in(apps, app_names, "Sheets"), times=2)
+    deadline = time.time() + 30
+    while not s8.window("untitled") and time.time() < deadline:
+      time.sleep(0.5)
+    s8.sync()
+    if s8.window("untitled"):
+      s8.write("12")
+      s8.key("return")
+      s8.write("30")
+      s8.key("return")
+      s8.write("=SUM(A1:A2)")
+      s8.key("return")
+      s8.key("up")
+      s8.choose("Format", "Currency")
+      s8.key("cmd+s")
+      s8.type("QemuSheet")
+      s8.key("return")
+      sh = system8.Sylk(s8.read_file("/Documents/QemuSheet"))
+      checks.record("Sheets, started from the Finder, evaluates formulas and "
+                    "saves SYLK",
+                    sh.cells[(0, 0)]["value"] == "12" and
+                    sh.cells[(1, 0)]["value"] == "30" and
+                    sh.cells[(2, 0)]["value"] == "42" and
+                    sh.cells[(2, 0)]["formula"] == "SUM(R[-2]C:R[-1]C)" and
+                    sh.formats[(2, 0)]["fmt"].startswith("$2"),
+                    repr(sh.cells))
+      s8.key("cmd+q")
+      deadline = time.time() + 15
+      while s8.app("Sheets") and time.time() < deadline:
+        time.sleep(0.3)
+      s8.sync()
+    else:
+      checks.record("Sheets, started from the Finder, evaluates formulas and "
+                    "saves SYLK", False, "no window called untitled")
+
     # Classic 68k Mac OS compatibility + Classic control panel toggle on m68k.
     classic_check, _ = con.run("test -f '/Applications/Classic Applications/Mac Info 68k' && echo yes")
     if classic_check.strip() == "yes":
@@ -299,6 +342,29 @@ def color_run(checks: emulators.Checks) -> None:
       s8.click(cpat[0] + 30, cpat[1] + 63)
       s8.key("cmd+q")
 
+    # Sound control panel & real Apple Sound Chip (EASC) audio output on m68k.
+    s8.choose("(system)", "Sound")
+    deadline = time.time() + 15
+    while not s8.window("Sound") and time.time() < deadline:
+      time.sleep(0.5)
+    s8.sync()
+    snd_win = s8.window("Sound")
+    if snd_win:
+      sx, sy = system8.pair(snd_win["at"])
+      # Select Marimba (row 3) and set volume to 7 -> triggers real ASC FIFO.
+      s8.click(sx + 190, sy + 94 + 3 * 17 + 8)
+      s8.click(sx + 53, sy + 104)
+      s8.sync()
+      time.sleep(0.8)
+      snd_st = system8.fields(s8.ctl("sound"))
+      s8.key("cmd+q")
+      deadline = time.time() + 10
+      while s8.app("Sound") and time.time() < deadline:
+        time.sleep(0.3)
+      s8.sync()
+    else:
+      snd_st = {}
+
     colors = s8.census()
     seen = s8.picture(LOGS / "system8-qemu.png")
     checks.record("the screen is in color, in the Platinum gray, and QEMU's "
@@ -323,6 +389,43 @@ def color_run(checks: emulators.Checks) -> None:
     except TimeoutError:
       down = False
     checks.record("Special > Shut Down powers the machine off", down)
+    try:
+      qemu.monitor.command("quit")
+      qemu._proc.wait(5)
+    except (OSError, subprocess.TimeoutExpired):
+      pass
+
+  # Parse QEMU's recorded WAV (patching chunk sizes if QEMU exited via signal).
+  audio_frames = 0
+  audio_peak = 0
+  audio_nonzero = 0
+  if qemu_wav.exists() and qemu_wav.stat().st_size > 44:
+    import struct
+    raw_file = qemu_wav.read_bytes()
+    if raw_file[:4] == b"RIFF" and raw_file[8:12] == b"WAVE":
+      channels, rate = struct.unpack_from("<HI", raw_file, 22)
+      bits = struct.unpack_from("<H", raw_file, 34)[0]
+      sw = bits // 8
+      pcm = raw_file[44:]
+      if sw in (1, 2) and channels > 0 and pcm:
+        audio_frames = len(pcm) // (sw * channels)
+        if sw == 1:
+          vals = [abs(b - 128) for b in pcm]
+        else:
+          ns = len(pcm) // 2
+          vals = [abs(v) for v in struct.unpack(f"<{ns}h", pcm[:ns * 2])]
+        audio_peak = max(vals)
+        thresh = 8 if sw == 1 else 256
+        audio_nonzero = sum(1 for v in vals if v >= thresh)
+  checks.record("Sound control panel drives QEMU's Apple Sound Chip (EASC) audio",
+                snd_win is not None and
+                snd_st.get("alert") == "Marimba" and
+                snd_st.get("volume") == "7" and
+                "asc" in snd_st.get("backend", "") and
+                audio_frames > 4000 and audio_nonzero > 2000 and
+                audio_peak > 1000,
+                f"backend={snd_st.get('backend')} frames={audio_frames} "
+                f"nonzero={audio_nonzero} peak={audio_peak}")
 
 
 def rom_run(checks: emulators.Checks, rom: str) -> None:

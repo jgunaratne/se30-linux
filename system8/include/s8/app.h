@@ -39,6 +39,7 @@ enum {
 	S8_EV_DRAG_OVER,	/* something dragged is over window, or 0 */
 	S8_EV_DROP,		/* ...and was let go there */
 	S8_EV_CLASSIC,		/* classic compatibility settings changed */
+	S8_EV_SOUND,		/* sound volume or alert sound changed */
 };
 
 typedef struct {
@@ -182,6 +183,10 @@ void s8_look(int look, int accent, int pattern);
 const S8ClassicCfg *s8_classic(void);
 int s8_classic_running(void);
 void s8_classic_set(const S8ClassicCfg *cfg, int action);
+const S8SoundCfg *s8_sound(void);
+void s8_sound_set(const S8SoundCfg *cfg, int action);
+int s8_sound_list(S8SoundList *list);
+void s8_sound_play(const char *name);
 void s8_shut_down(int how);	/* S8_SHUT_DOWN or S8_RESTART */
 /* The programs that are running. Returns how many. */
 int s8_apps(S8Apps *apps);

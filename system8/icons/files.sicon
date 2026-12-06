@@ -10,15 +10,16 @@ colors
   c CCCCCC      ; platinum gray / metal midtone
   a AAAAAA      ; medium gray / paper edge shadow
   8 888888      ; dark-mid gray / bevel shadow
-  5 555555      ; dark gray / floppy shell / recessed slot
-  2 222222      ; near-black shadow
-  L CCCCFF      ; periwinkle lit face
-  P 9999FF      ; periwinkle main face
-  S 666699      ; periwinkle shaded edge / crease
-  b 3366CC      ; classic Mac blue accent
-  B 003399      ; deep blue accent
-  k 99CCFF      ; sky blue highlight
-  g 00CC33      ; green drive LED
+  5 555555 black ; dark gray / floppy shell / recessed slot
+  2 222222 black ; near-black shadow
+  L CCCCFF white ; periwinkle lit face
+  P 9999FF white ; periwinkle main face
+  S 666699 white ; periwinkle shaded edge
+  C 666699 black ; periwinkle folder crease (crisp black in 1-bit)
+  b 3366CC black ; classic Mac blue accent
+  B 003399 black ; deep blue accent
+  k 99CCFF white ; sky blue highlight
+  g 00CC33 black ; green drive LED
 end
 
 ; ============================================================================
@@ -39,7 +40,7 @@ icon folder 32x32
 .#LPPPPPPPPPPP#.................
 .#LPPPPPPPPPPPP################.
 .#LPPPPPPPPPPPPPPPPPPPPPPPPPPPS#
-.#SSSSSSSSSSSSSSSSSSSSSSSSSSSSS#
+.#CCCCCCCCCCCCCCCCCCCCCCCCCCCCC#
 .#LLLLLLLLLLLLLLLLLLLLLLLLLLLLS#
 .#LPPPPPPPPPPPPPPPPPPPPPPPPPPPS#
 .#LPPPPPPPPPPPPPPPPPPPPPPPPPPPS#
@@ -68,7 +69,7 @@ icon folder_small 16x16
 ..#####.........
 .#LLLLL#........
 .#LPPPPP#######.
-.#SSSSSSSSSSSSS#
+.#CCCCCCCCCCCCC#
 .#LLLLLLLLLLLLS#
 .#LPPPPPPPPPPPS#
 .#LPPPPPPPPPPPS#
@@ -97,7 +98,7 @@ icon folder_system 32x32
 .#LPPPPPPPPPPP#.................
 .#LPPPPPPPPPPPP################.
 .#LPPPPPPPPPPPPPPPPPPPPPPPPPPPS#
-.#SSSSSSSSSSSSSSSSSSSSSSSSSSSSS#
+.#CCCCCCCCCCCCCCCCCCCCCCCCCCCCC#
 .#LLLLLLLLLLLLLLLLLLLLLLLLLLLLS#
 .#LPPPPPPPPPPPPPPPPPPPPPPPPPPPS#
 .#LPPPPPP############PPPPPPPPPS#
@@ -126,7 +127,7 @@ icon folder_system_small 16x16
 ..#####.........
 .#LLLLL#........
 .#LPPPPP#######.
-.#SSSSSSSSSSSSS#
+.#CCCCCCCCCCCCC#
 .#LP#########PS#
 .#LP#wwwwwww#PS#
 .#LP#ww#w#ww#PS#
@@ -155,7 +156,7 @@ icon folder_apps 32x32
 .#LPPPPPPPPPPP#.................
 .#LPPPPPPPPPPPP################.
 .#LPPPPPPPPPPPPPPPPPPPPPPPPPPPS#
-.#SSSSSSSSSSSSSSSSSSSSSSSSSSSSS#
+.#CCCCCCCCCCCCCCCCCCCCCCCCCCCCC#
 .#LLLLLLLLLLLLLLLLLLLLLLLLLLLLS#
 .#LPPPPPPPPPPPP##PPPPPPPPPPPPPS#
 .#LPPPPPPPPPPP#ee#PPPPPPPPPPPPS#
@@ -184,7 +185,7 @@ icon folder_apps_small 16x16
 ..#####.........
 .#LLLLL#........
 .#LPPPPP#######.
-.#SSSSSSSSSSSSS#
+.#CCCCCCCCCCCCC#
 .#LPPPP##PPPPPS#
 .#LPPP#ww#PPPPS#
 .#LPP#wBBw#PPPS#

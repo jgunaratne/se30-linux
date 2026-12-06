@@ -117,7 +117,10 @@ static void about_draw(S8Window *w, S8Surface *s, S8Rect dirty)
 	int i, x = 196, half = w->w / 2;
 
 	s8_fill(s, dirty, t->face);
-	s8_icon(s, 16, 10, &s8_icon_mac_se30);
+	if (t->mono)
+		s8_icon_mono(s, 16, 10, &s8_icon_mac_se30, 0);
+	else
+		s8_icon(s, 16, 10, &s8_icon_mac_se30);
 	s8_text(s, 68, 22, font, "System 8 (Copland)", t->text, 0);
 	s8_text(s, 68, 36, small, "Mackerel Linux for 68k Macintosh", t->text,
 		0);
@@ -139,7 +142,10 @@ static void about_draw(S8Window *w, S8Surface *s, S8Rect dirty)
 	for (i = 0; i < nrows; i++) {
 		int y = ROWS_Y + i * ROW_H;
 
-		s8_icon(s, 12, y, rows[i].icon);
+		if (t->mono)
+			s8_icon_mono(s, 12, y, rows[i].icon, 0);
+		else
+			s8_icon(s, 12, y, rows[i].icon);
 		s8_text_fit(s, 34, y + 11, 108, small, rows[i].name, t->text,
 			    0);
 		with_commas(rows[i].kb, text, sizeof(text));
@@ -198,6 +204,7 @@ void info_tick(void)
 
 typedef struct {
 	const S8Icon *icon;
+	S8MacIcon custom_icon;
 	char name[80];
 	char label[6][16];
 	char value[6][200];
@@ -242,7 +249,10 @@ static void info_draw(S8Window *w, S8Surface *s, S8Rect dirty)
 	int i;
 
 	s8_fill(s, dirty, t->face);
-	s8_icon(s, 14, 12, info->icon);
+	if (t->mono)
+		s8_icon_mono(s, 14, 12, info->icon, 0);
+	else
+		s8_icon(s, 14, 12, info->icon);
 	s8_text_fit(s, 58, 30, w->w - 70, s8_font_system(), info->name,
 		    t->text, 0);
 	s8_draw_separator(s, t, 8, 52, w->w - 16);
@@ -278,7 +288,13 @@ void info_open(const Item *item)
 
 	if (!info)
 		return;
-	info->icon = item->icon;
+	if (item->mac_icon) {
+		info->custom_icon = *item->mac_icon;
+		s8_mac_icon_rebind(&info->custom_icon);
+		info->icon = &info->custom_icon.large;
+	} else {
+		info->icon = item->icon;
+	}
 	snprintf(info->name, sizeof(info->name), "%s", item->name);
 	add_line(info, "Kind:", kind_name(item));
 	if (item->kind == K_VOLUME) {

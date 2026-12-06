@@ -506,8 +506,12 @@ static void paint_splash(void)
 		s8_fill(&screen, s8_rect(ix, iy, iw, ih), S8_WHITE);
 	}
 
-	s8_icon(&screen, ix + (iw - s8_icon_finder.w) / 2,
-		iy + SPLASH_ICON_Y, &s8_icon_finder);
+	if (mono)
+		s8_icon_mono(&screen, ix + (iw - s8_icon_finder.w) / 2,
+			     iy + SPLASH_ICON_Y, &s8_icon_finder, 0);
+	else
+		s8_icon(&screen, ix + (iw - s8_icon_finder.w) / 2,
+			iy + SPLASH_ICON_Y, &s8_icon_finder);
 	tw = s8_text_scaled_width(font, SPLASH_TITLE_TEXT, title_len, 0, 2);
 	s8_text_scaled(&screen, ix + (iw - tw) / 2,
 		       iy + SPLASH_TITLE_Y + font->ascent * 2 - 1, font,
@@ -1585,7 +1589,8 @@ void wm_key(int key, unsigned ch, int mods, int repeat)
 
 void wm_beep(void)
 {
-	menu_flash_bar();
+	if (!sound_play(0))
+		menu_flash_bar();
 }
 
 void wm_zoom(const S8Zoom *m)

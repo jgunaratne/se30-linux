@@ -28,13 +28,17 @@ Icons, cursors and patterns:
 
   colors           ; what each character stands for, until the next "colors"
     . none         ; see-through
-    # 000000
+    # 000000       ; default 1-bit ink: black if dark, white otherwise
     w FFFFFF
+    c CCCCCC white ; optional explicit 1-bit ink ("black" or "white")
   end
 
   icon folder 32x32
   ................................      ; 32 rows of 32 characters
   ...
+
+  mono folder 32x32                     ; optional hand-tuned 1-bit bitmap
+  ................................      ; '#' black, 'w' white, '.' clear
 
   cursor arrow 16x16 hot 1 1            ; '#' black, 'w' white, '.' nothing
   pattern desk 8x8                      ; a tile; nothing see-through
@@ -98,25 +102,16 @@ def nearest(rgb: tuple[int, int, int]) -> int:
   return best
 
 
-def mono_ink(index: int, x: int, y: int) -> bool:
-  """Whether palette color index is black at (x, y) on a 1-bit screen.
+def mono_threshold(index: int) -> bool:
+  """Default crisp 1-bit ink for a palette color: solid black or solid white.
 
-  Grays become the classic patterns: a quarter, a half, three quarters.
-  The C side (lib/screen.c) does the same thing.
+  Icons in 1-bit mode avoid halftone dithering so lines and fills stay sharp
+  against patterned backgrounds. Darker colors (lum < 0x45) become black;
+  lighter colors become white unless overridden in the .sicon colors table.
   """
   r, g, b = PALETTE[index]
   lum = (r * 77 + g * 150 + b * 29) >> 8
-  # One pixel in four, staggered from row to row (QuickDraw's ltGray).
-  sparse = (x & 3) == (2 if y & 1 else 0)
-  if lum >= 0xD0:
-    return False
-  if lum >= 0xA0:
-    return sparse
-  if lum >= 0x60:
-    return ((x + y) & 1) == 0
-  if lum >= 0x30:
-    return not sparse
-  return True
+  return lum < 0x45
 
 
 class Font:
@@ -165,6 +160,7 @@ class Image:
     self.height = height
     self.hot = (0, 0)
     self.rows: list[list[int | None]] = []
+    self.mono_rows: list[list[bool]] = []
 
 
 def strip_comment(line: str) -> str:
@@ -253,8 +249,10 @@ def parse_font(path: pathlib.Path) -> Font:
 
 def parse_icons(path: pathlib.Path) -> list[Image]:
   """Reads a .sicon file."""
-  images = []
+  images: list[Image] = []
+  by_name: dict[str, Image] = {}
   colors: dict[str, int | None] = {}
+  mono_colors: dict[str, bool] = {}
   lines = path.read_text(encoding="utf-8").splitlines()
   i = 0
   while i < len(lines):
@@ -266,28 +264,71 @@ def parse_icons(path: pathlib.Path) -> list[Image]:
     key = words[0]
     if key == "colors":
       colors = {}
+      mono_colors = {}
       while True:
         if i >= len(lines):
           raise AssetError(f"{where}: 'colors' has no 'end'")
-        entry = lines[i].split()
+        raw_entry = lines[i].split()
         i += 1
         # The character may itself be ';', so comments here start with " ;".
-        if not entry or entry[0] == ";" and len(entry) != 2:
+        if not raw_entry or raw_entry[0] == ";" and len(raw_entry) != 2:
           continue
-        if entry[0] == "end":
+        if raw_entry[0] == "end":
           break
+        # Strip any trailing comment starting with ';' after token 1.
+        entry = [raw_entry[0]]
+        for tok in raw_entry[1:]:
+          if tok.startswith(";"):
+            break
+          entry.append(tok)
         if len(entry[0]) != 1 or len(entry) < 2:
-          raise AssetError(f"{path}:{i}: expected 'CHARACTER RRGGBB'")
+          raise AssetError(f"{path}:{i}: expected 'CHARACTER RRGGBB [black|white]'")
         if entry[1] == "none":
           colors[entry[0]] = None
+          mono_colors[entry[0]] = False
         else:
           try:
             value = int(entry[1], 16)
           except ValueError:
             raise AssetError(f"{path}:{i}: '{entry[1]}' is not RRGGBB "
                              "or 'none'") from None
-          colors[entry[0]] = nearest(
-              (value >> 16 & 255, value >> 8 & 255, value & 255))
+          idx = nearest((value >> 16 & 255, value >> 8 & 255, value & 255))
+          colors[entry[0]] = idx
+          if len(entry) >= 3:
+            if entry[2] not in ("black", "white"):
+              raise AssetError(f"{path}:{i}: expected 'black' or 'white', "
+                               f"got '{entry[2]}'")
+            mono_colors[entry[0]] = entry[2] == "black"
+          else:
+            mono_colors[entry[0]] = mono_threshold(idx)
+      continue
+    if key == "mono":
+      try:
+        name = words[1]
+        width, height = (int(n) for n in words[2].lower().split("x"))
+      except (IndexError, ValueError):
+        raise AssetError(f"{where}: expected 'mono NAME WIDTHxHEIGHT'") from None
+      target = by_name.get(name)
+      if target is None or target.kind != "icon":
+        raise AssetError(f"{where}: no icon '{name}' defined before mono")
+      if (width, height) != (target.width, target.height):
+        raise AssetError(f"{where}: mono {name} is {width}x{height}, "
+                         f"not {target.width}x{target.height}")
+      mrows = []
+      for _ in range(height):
+        if i >= len(lines):
+          raise AssetError(f"{where}: the file ends inside mono {name}")
+        row = lines[i].rstrip("\n")
+        i += 1
+        if len(row) != width:
+          raise AssetError(f"{path}:{i}: mono {name}: this row is {len(row)} "
+                           f"wide, not {width}")
+        unknown = sorted(set(row) - set(".#w"))
+        if unknown:
+          raise AssetError(f"{path}:{i}: mono {name}: expected '.', 'w' or "
+                           f"'#', got {' '.join(repr(c) for c in unknown)}")
+        mrows.append([c == "#" for c in row])
+      target.mono_rows = mrows
       continue
     if key not in ("icon", "cursor", "pattern"):
       raise AssetError(f"{where}: unexpected '{key}'")
@@ -303,8 +344,10 @@ def parse_icons(path: pathlib.Path) -> list[Image]:
       if len(words) >= 6 and words[3] == "hot":
         image.hot = (int(words[4]), int(words[5]))
       table = {"#": 255, "w": 0, ".": None}
+      mtable = {"#": True, "w": False, ".": False}
     else:
       table = colors
+      mtable = mono_colors
     for _ in range(height):
       if i >= len(lines):
         raise AssetError(f"{where}: the file ends inside {key} {name}")
@@ -321,7 +364,9 @@ def parse_icons(path: pathlib.Path) -> list[Image]:
       if key == "pattern" and None in values:
         raise AssetError(f"{path}:{i}: a pattern cannot be see-through")
       image.rows.append(values)
+      image.mono_rows.append([mtable[c] for c in row])
     images.append(image)
+    by_name[name] = image
   return images
 
 
@@ -423,11 +468,12 @@ def font_specimen(font: Font) -> Canvas:
 def draw_image(canvas: Canvas, image: Image, x: int, y: int, scale: int,
                mono: bool) -> None:
   for iy, row in enumerate(image.rows):
+    mrow = image.mono_rows[iy]
     for ix, index in enumerate(row):
       if index is None:
         continue
       if mono:
-        rgb = (0, 0, 0) if mono_ink(index, ix, iy) else (255, 255, 255)
+        rgb = (0, 0, 0) if mrow[ix] else (255, 255, 255)
       else:
         rgb = PALETTE[index]
       canvas.block(x + ix * scale, y + iy * scale, scale, rgb)
@@ -565,8 +611,16 @@ def emit_image(image: Image, out: list[str]) -> None:
         packed[x // 8] |= 0x80 >> (x % 8)
     out.append("  " + ",".join(f"0x{v:02X}" for v in packed) + ",")
   out.append("};")
+  out.append(f"static const uint8_t {ident}_mono[] = {{")
+  for row, mrow in zip(image.rows, image.mono_rows):
+    packed = bytearray(stride)
+    for x, (index, ink) in enumerate(zip(row, mrow)):
+      if index is not None and ink:
+        packed[x // 8] |= 0x80 >> (x % 8)
+    out.append("  " + ",".join(f"0x{v:02X}" for v in packed) + ",")
+  out.append("};")
   out.append(f"const S8Icon s8_icon_{ident} = {{ {image.width}, "
-             f"{image.height}, {ident}_pixels, {ident}_mask }};")
+             f"{image.height}, {ident}_pixels, {ident}_mask, {ident}_mono }};")
   out.append("")
 
 

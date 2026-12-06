@@ -33,9 +33,13 @@ control panel.
   goes on doing what it is asked.
 * **SimpleText**, which edits plain text; **Paint**, a black-and-white
   bitmap painting program; **Write**, a word processor with styled text and
-  a ruler; **Terminal**, a window onto the Linux underneath; **Calculator**;
+  a ruler; **Sheets**, a spreadsheet with formulas, formatting and SYLK/CSV
+  files; **Terminal**, a window onto the Linux underneath; **Calculator**;
   **Appearance**, which switches among four looks while everything is
-  running: Platinum, Hi-Tech, Gizmo, and plain black and white; and
+  running: Platinum, Hi-Tech, Gizmo, and plain black and white;
+  **Sound**, which selects the alert sound from `System Folder/Sounds` and
+  adjusts the 0–7 speaker volume (driving the Macintosh Apple Sound Chip /
+  EASC, or flashing the menu bar when muted); and
   **Classic**, the control panel that turns 68k Mac OS binary and API
   compatibility on or off, sets per-app memory and Gestalt system version,
   lists running Classic applications, and stops them.
@@ -110,9 +114,10 @@ System Folder/System              the window server
 System Folder/Finder
 System Folder/Classic             the 68k Mac OS binary runner
 System Folder/Apple Menu Items/   what the Apple menu lists
-System Folder/Preferences/        Appearance and Classic preferences
-Applications/                     SimpleText, Paint, Write, Terminal,
-                                  Calculator, Appearance, Classic
+System Folder/Preferences/        Appearance, Sound and Classic preferences
+System Folder/Sounds/             alert sounds (22257 Hz 8-bit WAV)
+Applications/                     SimpleText, Paint, Write, Sheets, Terminal,
+                                  Calculator, Appearance, Sound, Classic
 Applications/Classic Applications/ sample 68000 MacBinary APPL binaries
 Documents/
 Read Me
@@ -205,7 +210,7 @@ A program is an ordinary Linux program linked with the library in `lib/`
 (`include/s8/app.h`): windows, events, menus, and controls drawn in the
 current appearance. Each directory under `apps/` with a `name` file is one
 program; smaller ones are a single file (`apps/calculator/main.c` is the
-shortest), and Paint and Write are split into a few files each.
+shortest), and Paint, Write and Sheets are split into a few files each.
 
 A program says which parts of a window have changed and draws those again,
 no more. A few such parts are kept apart, so that a caret here and a scroll
@@ -254,9 +259,37 @@ Write keeps its documents as a portable subset of Rich Text Format (RTF) and
 reads RTF written by other word processors, ignoring features it does not
 display. Plain-text files open into an untitled document so they are not
 overwritten with RTF unasked; File > Save As Text writes plain UTF-8. The
-Finder tells Paint pictures, Write documents and plain text apart by looking
-at the first bytes of a file rather than its name, gives each its own icon,
-and opens it in the matching program.
+Finder tells Paint pictures, Write documents, Sheets spreadsheets and plain
+text apart by looking at the first bytes of a file (or `.slk`/`.csv`
+endings), gives each its own icon, and opens it in the matching program.
+
+### Sheets
+
+A spreadsheet (`apps/sheets/`) of 256 rows by 64 columns (`A1`..`BL256`),
+backed by a sparse hash table so small workbooks use little memory on an
+8 MB SE/30. Across the top is a formula bar with a cell/range name box,
+cancel and confirm buttons, and an entry field; clicking or dragging cells
+while editing a formula inserts their A1 reference or range. Column headers
+drag to resize and double-click to auto-fit, and the bottom-left status bar
+shows live `Sum` and `Avg` for multi-cell selections.
+
+Formulas support standard operator precedence, relative and absolute (`$A$1`)
+references, cycle detection (`#CIRC!`), short-circuit `IF`, and built-in
+aggregation, math, logic, lookup and text functions (`SUM`, `AVERAGE`, `MIN`,
+`MAX`, `COUNT`, `COUNTA`, `COUNTBLANK`, `PRODUCT`, `MEDIAN`, `STDEV`, `SUMIF`,
+`COUNTIF`, `IF`, `IFERROR`, `AND`, `OR`, `NOT`, `VLOOKUP`, `INDEX`, `MATCH`,
+`ROUND`, `SQRT`, `MOD`, `POWER`, `LOG`, `LEFT`, `RIGHT`, `MID`, `CONCAT`, and
+more). Fill Down, Fill Right, drag-handle fill, Insert/Delete Row/Column,
+Sort, Auto-Sum, number formats (General, Fixed, Currency, Percent, Comma,
+Integer), alignment, Bold/Italic, Undo, Find, Go To Cell and Show Formulas
+are included.
+
+![Sheets on System 8](system8-sheets.png)
+
+Sheets keeps its workbooks in standard SYLK (`ID;P...`, with R1C1 formulas,
+cached values, column widths and cell formats) and imports/exports RFC-4180
+CSV. CSV files open into an unsaved sheet so Save does not overwrite them with
+SYLK unasked; File > Save As CSV writes evaluated values.
 
 ### Copying
 
@@ -290,6 +323,18 @@ filled with black, white and the grays that come out as patterns, and the
 same drawing code produces the black-and-white look. "Black & White" in the
 control panel does that on a screen that could do more.
 
+### Sound
+
+The window server drives the Macintosh Apple Sound Chip (ASC on the SE/30 and
+its relatives; Enhanced ASC on QEMU's Quadra 800) directly via `/dev/mem` from
+a dedicated worker process so alert playback never stalls window painting.
+Alert sounds live as 22,257 Hz 8-bit unsigned mono WAV files in
+`System Folder/Sounds/` (generated with `scripts/generate-sounds.sh` via the
+ElevenLabs Sound Effects API; users can drop additional WAV files there as
+well). The **Sound** control panel sets the 0–7 speaker volume, Mute toggle,
+and alert sound (`System Folder/Preferences/Sound`). When muted or without
+audio hardware, alerts fall back to flashing the menu bar.
+
 ### The back door
 
 The server listens on a second socket for commands, one line of text each:
@@ -304,12 +349,14 @@ program had caught up, by the Mac's own clock.
 
 Three tests cover System 8, all run by `test/all.sh`.
 
-`test/unit.sh` includes two C unit tests (`test/paint_test.c` and
-`test/write_test.c`) built with AddressSanitizer and UndefinedBehaviorSanitizer
-where the compiler has them: they check Paint's packed 1-bit drawing,
-blitting, flood fill, lasso tightening and PackBits files, and Write's style
-runs, paragraph formats, UTF-8 cleaning and RTF reader/writer, against slow
-reference models and fuzz inputs.
+`test/unit.sh` includes C unit tests (`test/paint_test.c`,
+`test/write_test.c` and `test/sheets_test.c`) built with AddressSanitizer and
+UndefinedBehaviorSanitizer where the compiler has them: they check Paint's
+packed 1-bit drawing, blitting, flood fill, lasso tightening and PackBits
+files, Write's style runs, paragraph formats, UTF-8 cleaning and RTF
+reader/writer, and Sheets's sparse store, formula parser/evaluator, cycle
+detection, structural edits and SYLK/CSV files, against reference models and
+fuzz inputs.
 
 `test/system8_host_test.py` runs everything above the kernel on this
 machine, with the compiler's checks for memory and arithmetic mistakes
@@ -323,8 +370,11 @@ picture's icon, its tools, Undo, selections, FatBits, Save As and (when
 installed) Netpbm `macptopbm`/`pbmtomacp` interoperability; Write opened
 from an RTF icon, its fonts, styles, ruler buttons and markers, Undo,
 styled Copy/Paste, Find, Change All, Save As Text and plain-text import;
+Sheets opened from a SYLK icon, point-and-click formulas, Fill Down, Auto-Sum,
+formatting, column resize, Copy/Paste with relative formulas, Undo, CSV
+export/import and incremental redraws;
 windows moved, zoomed and rolled up; the appearance changed under running
-programs; Paint and Write fitting on the 512 by 342 1-bit screen; and the
+programs; Paint, Write and Sheets fitting on the 512 by 342 1-bit screen; and the
 Finder killed in the middle of a copy, and back again with nothing half made
 left behind.
 
@@ -353,7 +403,8 @@ several ways:
   does not stop the Finder answering its menus; Paint draws a rectangle,
   pours a pattern into it and saves a file verified pixel for pixel; Write
   sets styled text and paragraph alignment and saves Rich Text verified on
-  the host; Shut Down powers the machine off.
+  the host; Sheets enters values and a `SUM` formula, applies Currency
+  formatting, and saves SYLK verified on the host; Shut Down powers the machine off.
 * from the Quadra's ROM, through the boot loader, with 8 MB of memory. The
   desktop comes up, the Macintosh partition on the disk is mounted beside
   the System 8 one, and with the Finder and SimpleText running about 1.5 MB
@@ -466,7 +517,10 @@ real thing.
 ## Limits
 
 * One user, who is root, as in the plain system.
-* No sound. A beep flashes the menu bar.
+* Audio output plays alert sounds and `SysBeep` over the Apple Sound Chip
+  (or flashes the menu bar when muted or without audio hardware); streaming
+  multichannel Sound Manager synthesis for Classic 68k games is not yet
+  emulated.
 * The Finder sets icons out on a grid in order of name; they cannot be
   left where they are dropped. It makes no aliases, though it follows
   them. Lists are sorted by name only.
@@ -476,13 +530,14 @@ real thing.
   copy cut short with no chance to clear up, by the power going off, say,
   leaves what it had made under a name that starts `.copy-`, which the
   Finder does not show.
-* SimpleText, Paint, Write and Terminal ask for a file by having its name
+* SimpleText, Paint, Write, Sheets and Terminal ask for a file by having its name
   typed: there is no dialog for finding one. Terminal's text cannot be
   selected.
-* Paint and Write each keep one document open at a time, and neither prints
-  nor breaks documents into pages. The server's clipboard carries plain text
-  only: Write keeps styles on its own clipboard while the server's text
-  matches, and Paint keeps copied picture pieces to itself. Write has three
+* Paint, Write and Sheets each keep one document open at a time, and none prints
+  or breaks documents into pages. The server's clipboard carries plain text
+  only: Write keeps styles and Sheets keeps formulas and formats on its own
+  clipboard while the server's text matches, and Paint keeps copied picture
+  pieces to itself. Write has three
   fonts at two sizes (regular and double), and Paint's text tool turns typed
   text into bitmap pixels once you finish typing.
 * Menus do not have submenus.
@@ -511,6 +566,7 @@ system8/
   apps/         the other programs, one folder each (including the Classic control panel)
   fonts/        the three typefaces, drawn as text
   icons/        icons, pointers and desktop patterns, drawn as text
+  sounds/       alert sound WAV files (22257 Hz 8-bit mono PCM)
   tools/        mkassets.py turns those into C; mkvolume.py makes the disk;
                 s8ctl, ontodisk and volumes are small programs for the Mac
   volume/       files that go on the disk as they are

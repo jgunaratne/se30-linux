@@ -9,15 +9,15 @@ colors
   c CCCCCC      ; platinum
   a AAAAAA      ; shaded platinum
   8 888888      ; dark gray
-  5 555555      ; charcoal bristles
-  p FFCC99      ; wood, lit
-  o CC9966      ; wood, shaded
-  y FFCC00      ; yellow paint
-  R CC0000      ; red paint
-  x FF6666      ; red paint, lit
-  B 3366CC      ; blue paint, and the brush's handle
-  L 99CCFF      ; the handle, lit
-  G 33CC33      ; green paint
+  5 555555 black ; charcoal bristles
+  p FFCC99 white ; wood, lit
+  o CC9966 white ; wood, shaded
+  y FFCC00 white ; yellow paint
+  R CC0000 black ; red paint
+  x FF6666 white ; red paint, lit
+  B 3366CC black ; blue paint, and the brush's handle
+  L 99CCFF white ; the handle, lit
+  G 33CC33 black ; green paint
   d DDDDDD      ; paper in shadow
 end
 

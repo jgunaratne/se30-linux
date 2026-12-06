@@ -68,5 +68,39 @@
           "text": "Classic Sketch is a 68000 Mac OS binary running on ^0 (^1 free)." }
       ]
     }
+  ],
+  "icon": [
+    "................................",
+    "....####################........",
+    "....#wwwwwwwwwwwwwwwwww##.......",
+    "....#wwwwwwwwwwwwwwwwww#w#......",
+    "....#wwwwwwwwwwwwwwwwww#ww#.....",
+    "....#wwwwwwwwwwwwwwwwww#####....",
+    "....#wwwww####wwwwwwwwwwwww#....",
+    "....#wwww#rrrr#wwwwwwww#www#....",
+    "....#www#rrrrrr#wwwwww#y#ww#....",
+    "....#www#rrrrrr#wwwww#yy#ww#....",
+    "....#wwww#rrrr#wwwww#yyy#ww#....",
+    "....#wwwww####wwwww#yyy#www#....",
+    "....#wwwwwwwwwwwww#yyy#wwww#....",
+    "....#ww######wwww#yyy#wwwww#....",
+    "....#ww#bbbb#www#yyy#wwwwww#....",
+    "....#ww#bbbb#ww#yyy#wwwwwww#....",
+    "....#ww#bbbb#w#ttt#wwwwwwww#....",
+    "....#ww#bbbb##ttt#www####ww#....",
+    "....#ww######ttt#www#gggg#w#....",
+    "....#wwwwwww#tt#www#gggggg##....",
+    "....#wwwwww###wwww#gggggggg#....",
+    "....#wwwwww#wwwwww#gggggggg#....",
+    "....#wwwwwwwwwwwwww#gggggg##....",
+    "....#wwwwwwwwwwwwwww####www#....",
+    "....#ww################wwww#....",
+    "....#wwwwwwwwwwwwwwwwwwwwww#....",
+    "....#wwwwwwwwwwwwwwwwwwwwww#....",
+    "....########################....",
+    ".....mmmmmmmmmmmmmmmmmmmmmmm....",
+    "................................",
+    "................................",
+    "................................"
   ]
 }

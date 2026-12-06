@@ -58,7 +58,7 @@ define app_rule
 APPS += $(O)/bin/$(2)
 $(O)/bin/$(2): $$(patsubst %.c,$(O)/%.o,$$(sort $$(wildcard $(1)/*.c))) $(O)/libs8.a
 	@mkdir -p $$(dir $$@)
-	$(CC) $(LDFLAGS) -o $$@ $$^
+	$(CC) $(LDFLAGS) -o $$@ $$^ -lm
 endef
 $(foreach d,$(APP_DIRS),$(eval $(call app_rule,$(d),$(shell cat $(d)/name))))
 

@@ -1242,6 +1242,267 @@ def write_checks(s8: system8.HostSystem8, checks: emulators.Checks) -> None:
   s8.key("cmd+w")                   # the Finder's window onto Documents
 
 
+SHEETS_SAMPLE = (
+    "ID;PSheets;N;E\n"
+    "B;Y4;X3\n"
+    "F;W1 1 15\n"
+    "F;Y1;X1;FG2L;SD\n"
+    "C;Y1;X1;K\"Item\"\n"
+    "F;Y1;X2;FG2R;SD\n"
+    "C;Y1;X2;K\"Qty\"\n"
+    "F;Y1;X3;FG2R;SD\n"
+    "C;Y1;X3;K\"Cost\"\n"
+    "C;Y2;X1;K\"Apples\"\n"
+    "C;Y2;X2;K4\n"
+    "F;Y2;X3;F$2D\n"
+    "C;Y2;X3;K6;ERC[-1]*1.5\n"
+    "C;Y3;X1;K\"Pears\"\n"
+    "C;Y3;X2;K10\n"
+    "F;Y3;X3;F$2D\n"
+    "C;Y3;X3;K20;ERC[-1]*2\n"
+    "F;Y4;X1;FG2L;SD\n"
+    "C;Y4;X1;K\"Total\"\n"
+    "F;Y4;X3;F$2D;SD\n"
+    "C;Y4;X3;K26;ESUM(R[-2]C:R[-1]C)\n"
+    "E\n"
+)
+
+
+def sheets_redraw_checks(s8: system8.HostSystem8, checks: emulators.Checks,
+                         title: str) -> None:
+  """Sheets draws again only the cells and chrome a change touches."""
+  window = s8.window(title)
+  sheets = system8.SheetsWindow(s8, title)
+  at = system8.pair(window["at"])
+  size = system8.pair(window["size"], "x")
+  screen_h = int(s8.screen().split(",")[0].split("x")[1])
+  looked, wrong = [], []
+
+  def look(after: str) -> None:
+    looked.append(after)
+    s8.ctl(f"move 2 {screen_h - 2}")
+    in_parts = s8.pixels(at, size)
+    s8.ctl("look 1 0 0")
+    s8.ctl("look 0 0 0")
+    whole = s8.pixels(at, size)
+    if in_parts != whole or len(set(whole)) < 3:
+      if not wrong:
+        save_picture(LOGS / "system8-host-sheets-in-parts.png", size, in_parts)
+        save_picture(LOGS / "system8-host-sheets-whole.png", size, whole)
+      wrong.append(after)
+
+  s8.write("Long overflowing title across columns")
+  s8.key("return")
+  look("entering overflowing text")
+  s8.write("10")
+  s8.key("return")
+  s8.write("25")
+  s8.key("return")
+  s8.write("=SUM(A2:A3)")
+  s8.key("return")
+  look("entering numbers and a formula")
+  s8.click(*sheets.cell(0, 1))
+  look("clicking a cell inside overflow")
+  s8.write("Stop")
+  s8.key("return")
+  look("truncating overflow with a neighbor")
+  s8.drag(*sheets.cell(1, 0), *sheets.cell(3, 1))
+  look("dragging a multi-cell selection")
+  s8.choose("Format", "Currency")
+  s8.choose("Format", "Bold")
+  look("formatting a range")
+  s8.key("cmd+z")
+  look("undoing a format")
+  s8.choose("View", "Show Formulas")
+  look("showing formulas")
+  s8.choose("View", "Show Formulas")
+  look("hiding formulas again")
+  checks.record("Sheets draws incrementally and leaves the window as drawing "
+                "all of it would", not wrong,
+                f"after {len(looked)} kinds of change" if not wrong else
+                "not after " + ", ".join(wrong))
+
+
+def sheets_checks(s8: system8.HostSystem8, checks: emulators.Checks) -> None:
+  """Sheets: formulas, formatting, fill, sort, SYLK and CSV files."""
+  root = s8.root
+  docs = root / "Documents"
+  (docs / "Budget").write_text(SHEETS_SAMPLE)
+
+  def answer(text: str) -> bool:
+    asking = any(w["kind"] == "alert" for w in s8.windows())
+    s8.write(text)
+    s8.key("return")
+    return asking
+
+  def saved(name: str) -> system8.Sylk:
+    s8.key("cmd+s")
+    return system8.Sylk((docs / name).read_bytes())
+
+  s8.click(*s8.desktop_icon(0), times=2)
+  disk = s8.window("Macintosh HD")
+  s8.click(*s8.icon_in(disk, system8.shown_names(root), "Documents"),
+           times=2)
+  s8.click(*s8.icon_in(s8.window("Documents"), system8.shown_names(docs),
+                       "Budget"), times=2)
+  opened = wait_for(lambda: s8.app("Sheets") and s8.window("Budget"))
+  s8.sync()
+  if not opened:
+    checks.record("a spreadsheet icon in the Finder opens it in Sheets",
+                  False, "no window called Budget")
+    return
+
+  checks.record("a spreadsheet icon in the Finder opens it in Sheets, which "
+                "takes the menu bar",
+                s8.app("Sheets")["front"] == "1" and
+                s8.menu_titles()[1:6] == ["File", "Edit", "Sheet", "Format",
+                                          "View"])
+
+  # Edit B2 from 4 to 8, save, and verify dependent formulas C2 & C4 update.
+  sheets = system8.SheetsWindow(s8, "Budget")
+  sheets.widths[0] = 90
+  s8.click(*sheets.cell(1, 1))
+  s8.write("8")
+  s8.key("return")
+  kept = saved("Budget")
+  checks.record("editing a cell recalculates dependent formulas and saves "
+                "standard SYLK",
+                kept.cells[(1, 1)]["value"] == "8" and
+                kept.cells[(1, 2)]["value"] == "12" and
+                kept.cells[(3, 2)]["value"] == "32" and
+                kept.cells[(3, 2)]["formula"] == "SUM(R[-2]C:R[-1]C)" and
+                kept.col_w.get(0) == 90 and
+                kept.formats[(3, 2)]["fmt"].startswith("$2"),
+                f"C2={kept.cells.get((1, 2))} C4={kept.cells.get((3, 2))}")
+
+  # Build a new spreadsheet: headers, numbers, point-and-click formula,
+  # Fill Down, Auto-Sum, Format Currency + Bold, resize col, Sort, Insert Row.
+  s8.key("cmd+n")
+  sheets = system8.SheetsWindow(s8, "untitled")
+  s8.write("Product")
+  s8.key("tab")
+  s8.write("Units")
+  s8.key("tab")
+  s8.write("Price")
+  s8.key("tab")
+  s8.write("Revenue")
+  s8.key("return")
+  # Row 2..4 data.
+  for row, (name, qty, price) in enumerate(
+      [("Widget", "12", "$15.00"), ("Gadget", "5", "$42.50"),
+       ("Sprocket", "20", "$8.25")], start=1):
+    s8.click(*sheets.cell(row, 0))
+    s8.write(name)
+    s8.key("tab")
+    s8.write(qty)
+    s8.key("tab")
+    s8.write(price)
+    s8.key("return")
+  # Point-and-click formula in D2: "=B2*C2" by clicking B2 and C2.
+  s8.click(*sheets.cell(1, 3))
+  s8.write("=")
+  s8.click(*sheets.cell(1, 1))
+  s8.write("*")
+  s8.click(*sheets.cell(1, 2))
+  s8.key("return")
+  # Fill Down D2:D4, then Auto-Sum in D5.
+  s8.drag(*sheets.cell(1, 3), *sheets.cell(3, 3))
+  s8.key("cmd+d")
+  s8.click(*sheets.cell(4, 0))
+  s8.write("Total")
+  s8.key("return")
+  s8.click(*sheets.cell(4, 3))
+  s8.choose("Sheet", "Auto-Sum")
+  # Format D2:D5 Currency and row 1 + row 5 Bold.
+  s8.drag(*sheets.cell(1, 3), *sheets.cell(4, 3))
+  s8.choose("Format", "Currency")
+  s8.drag(*sheets.cell(0, 0), *sheets.cell(0, 3))
+  s8.choose("Format", "Bold")
+  s8.drag(*sheets.cell(4, 0), *sheets.cell(4, 3))
+  s8.choose("Format", "Bold")
+  # Widen column A by dragging its header divider.
+  dx, dy = sheets.col_divider(0)
+  s8.drag(dx, dy, dx + 24, dy)
+  s8.key("cmd+s")
+  asked = answer("Sales")
+  sales = system8.Sylk((docs / "Sales").read_bytes()) if (
+      docs / "Sales").exists() else None
+  s8.shot(LOGS / "system8-host-sheets.png")
+  checks.record("point-and-click formulas, Fill Down, Auto-Sum, formatting "
+                "and column resize work and save",
+                asked and sales is not None and
+                sales.cells[(1, 3)]["value"] == "180" and
+                sales.cells[(2, 3)]["value"] == "212.5" and
+                sales.cells[(3, 3)]["value"] == "165" and
+                sales.cells[(4, 3)]["value"] == "557.5" and
+                sales.cells[(4, 3)]["formula"] == "SUM(R[-3]C:R[-1]C)" and
+                sales.col_w.get(0, 0) >= 84 and
+                "D" in sales.formats.get((0, 0), {}).get("style", ""),
+                f"D2..D5={[sales.cells.get((r, 3)) for r in range(1, 5)]}"
+                if sales else "no file called Sales")
+  if sales is None:
+    return
+
+  # Copy & Paste shifts relative formulas; Undo takes it back.
+  s8.click(*sheets.cell(1, 3))
+  s8.key("cmd+c")
+  s8.click(*sheets.cell(6, 3))
+  s8.key("cmd+v")
+  pasted = saved("Sales")
+  s8.key("cmd+z")
+  undone = saved("Sales")
+  checks.record("Copy/Paste preserves relative formulas and Undo reverts",
+                pasted.cells.get((6, 3), {}).get("formula") ==
+                "RC[-2]*RC[-1]" and (6, 3) not in undone.cells,
+                f"pasted={pasted.cells.get((6, 3))}")
+
+  # Save As CSV exports evaluated values.
+  s8.choose("File", "Save As CSV")
+  answer("Sales.csv")
+  csv_path = docs / "Sales.csv"
+  csv_text = csv_path.read_text() if csv_path.exists() else ""
+  checks.record("Save As CSV writes evaluated values as RFC-4180 CSV",
+                csv_path.exists() and "Product,Units,Price,Revenue" in csv_text
+                and "Widget,12,$15.00,$180.00" in csv_text
+                and "Total,,,$557.50" in csv_text,
+                repr(csv_text[:120]))
+
+  # Opening a CSV opens as an unsaved sheet so Save asks before overwriting.
+  raw_csv = docs / "Import.csv"
+  raw_csv.write_text("Name,Score\nAda,98\nGrace,100\n")
+  s8.key("cmd+o")
+  answer("Import.csv")
+  opened_csv = s8.window("Import.csv")
+  s8.key("cmd+s")
+  csv_asked = any(w["kind"] == "alert" for w in s8.windows())
+  s8.key("esc")
+  checks.record("opening a CSV loads it without silently overwriting on Save",
+                opened_csv is not None and csv_asked and
+                raw_csv.read_text() == "Name,Score\nAda,98\nGrace,100\n")
+
+  # Quitting with unsaved changes asks first; Cancel keeps Sheets running.
+  s8.write("Changed")
+  s8.key("return")
+  s8.key("cmd+q")
+  quit_asked = any(w["kind"] == "alert" for w in s8.windows())
+  s8.key("esc")
+  checks.record("quitting Sheets with unsaved changes asks first",
+                quit_asked and s8.app("Sheets") is not None)
+  s8.key("cmd+s")
+  answer("Imported")
+
+  # Incremental redraw exactness check.
+  s8.key("cmd+n")
+  sheets_redraw_checks(s8, checks, "untitled")
+  s8.key("cmd+s")
+  answer("SheetScratch")
+  s8.key("cmd+q")
+  checks.record("Command-Q quits Sheets once saved",
+                bool(wait_for(lambda: s8.app("Sheets") is None)))
+  s8.sync()
+  s8.key("cmd+w")                   # the Finder's window onto Documents
+
+
 def survival_checks(s8: system8.HostSystem8,
                     checks: emulators.Checks) -> None:
   """What happens when things end."""
@@ -1294,6 +1555,7 @@ def main() -> int:
       program_checks(s8, checks)
       paint_checks(s8, checks)
       write_checks(s8, checks)
+      sheets_checks(s8, checks)
       s8.shot(LOGS / "system8-host-color.png")
       survival_checks(s8, checks)
     except TROUBLE as e:
@@ -1341,12 +1603,28 @@ def main() -> int:
       s8.click(*s8.icon_in(disk, system8.shown_names(s8.root),
                            "Applications"), times=2)
       apps = s8.window("Applications")
-      for app in ("Paint", "Write"):
+      s8.click(*s8.zoom_box(apps))
+      apps = s8.window("Applications")
+      for app in ("Paint", "Write", "Sheets"):
         s8.click(*s8.icon_in(apps,
                              system8.shown_names(s8.root / "Applications"),
                              app), times=2)
         win = wait_for(lambda: s8.app(app) and s8.window("untitled"))
         s8.sync()
+        if app == "Sheets" and win is not None:
+          s8.write("Item")
+          s8.key("tab")
+          s8.write("Cost")
+          s8.key("return")
+          s8.key("left")
+          s8.write("SE/30")
+          s8.key("tab")
+          s8.write("$4369")
+          s8.key("return")
+          s8.shot(LOGS / "system8-host-sheets-se30.png")
+          s8.key("cmd+s")
+          s8.write("SE30Sheet")
+          s8.key("return")
         ax, ay = system8.pair(win["at"]) if win else (999, 999)
         aw, ah = system8.pair(win["size"], "x") if win else (999, 999)
         colors = s8.census()

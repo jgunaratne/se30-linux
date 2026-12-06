@@ -30,8 +30,10 @@ static const struct {
 	{ "Calculator", "calculator" },
 	{ "Appearance", "appearance" },
 	{ "Classic", "classic" },
+	{ "Sound", "sound" },
 	{ "Paint", "paint" },
 	{ "Write", "write" },
+	{ "Sheets", "sheets" },
 };
 
 /* At the top of the disk System 8 runs from: the folders of the Linux
@@ -101,6 +103,8 @@ const char *kind_name(const Item *item)
 		return "Paint document";
 	case K_WRITE:
 		return "Write document";
+	case K_SHEETS:
+		return "Sheets document";
 	}
 	return "document";
 }
@@ -156,6 +160,7 @@ void disk_space(const char *path, long long *total, long long *avail)
  * told by its name, or failing that by how it begins:
  *
  *   Write's documents begin "{\rtf";
+ *   Sheets's begin "ID;P" (SYLK), or end in .slk, .sylk or .csv;
  *   Paint's begin with four bytes that say 0, 2 or 3 and have nothing in
  *   the last 204 of their first 512, or have come through MacBinary and
  *   say PNTG where that keeps a file's type;
@@ -167,12 +172,18 @@ static int kind_of(const char *path, const char *name, long long size)
 		".txt", ".text", ".md", ".c", ".h", ".sh", ".conf", ".log",
 		".html", ".py",
 	};
+	static const char *const sheet_endings[] = {
+		".slk", ".sylk", ".csv",
+	};
 	const char *dot = strrchr(name, '.');
 	unsigned char buf[512];
 	unsigned i;
 	int fd, n;
 
 	if (dot) {
+		for (i = 0; i < sizeof(sheet_endings) / sizeof(sheet_endings[0]); i++)
+			if (!strcasecmp(dot, sheet_endings[i]))
+				return K_SHEETS;
 		for (i = 0; i < sizeof(endings) / sizeof(endings[0]); i++)
 			if (!strcasecmp(dot, endings[i]))
 				return K_TEXT;
@@ -184,6 +195,8 @@ static int kind_of(const char *path, const char *name, long long size)
 	close(fd);
 	if (n >= 5 && !memcmp(buf, "{\\rtf", 5))
 		return K_WRITE;
+	if (n >= 4 && !memcmp(buf, "ID;P", 4))
+		return K_SHEETS;
 	if (n == (int)sizeof(buf) && size >= 512 + 2 * 720 && !buf[0]) {
 		if (buf[1] >= 1 && buf[1] <= 63 && !buf[74] && !buf[82] &&
 		    !memcmp(buf + 65, "PNTG", 4))
@@ -270,6 +283,24 @@ static void set_icons(Item *item)
 		item->icon = &s8_icon_write_doc;
 		item->small = &s8_icon_write_doc_small;
 		break;
+	case K_SHEETS:
+		item->icon = &s8_icon_sheets_doc;
+		item->small = &s8_icon_sheets_doc_small;
+		break;
+	}
+	if ((item->kind == K_MAC_APP || item->kind == K_DOC) &&
+	    item->path && item->path[0]) {
+		S8MacIcon *mi = malloc(sizeof(*mi));
+
+		if (mi) {
+			if (!s8_mac_load_icon(item->path, mi)) {
+				item->mac_icon = mi;
+				item->icon = &mi->large;
+				item->small = &mi->small;
+			} else {
+				free(mi);
+			}
+		}
 	}
 }
 
@@ -341,6 +372,7 @@ void items_free(View *v)
 	for (i = 0; i < v->count; i++) {
 		free(v->items[i].name);
 		free(v->items[i].path);
+		free(v->items[i].mac_icon);
 	}
 	free(v->items);
 	v->items = 0;

@@ -277,7 +277,7 @@ static int bm1_draw_text(MacVM *vm, const OffBM *bm, int x, int baseline,
 		const S8Glyph *g;
 		int row, col, sy, sx;
 
-		if (ch == ' ') {
+		if (ch == ' ' || ch == 0xCA) {
 			x += f->space * scale;
 			continue;
 		}
@@ -883,9 +883,6 @@ static void proc_to_s8(int16_t proc_id, int go_away, int *kind, int *flags)
 	*flags = go_away ? S8_WF_CLOSE : 0;
 	switch (proc_id) {
 	case 1: /* dBoxProc */
-		*kind = S8_WIN_ALERT;
-		*flags = 0;
-		break;
 	case 2: /* plainDBox */
 	case 3: /* altDBoxProc */
 		*kind = S8_WIN_PLAIN;
@@ -1261,27 +1258,48 @@ static MacCtrl *ctrl_by_handle(MacVM *vm, uint32_t h)
 	return 0;
 }
 
+static void sanitize_mac_text(const char *src, char *dst, size_t room,
+			      int single_line)
+{
+	size_t i = 0;
+
+	if (!room)
+		return;
+	while (src && *src && i < room - 1) {
+		unsigned char c = (unsigned char)*src++;
+
+		if (c == 0xCA)
+			c = ' ';
+		else if (single_line && (c == '\r' || c == '\n'))
+			c = ' ';
+		dst[i++] = (char)c;
+	}
+	dst[i] = 0;
+}
+
 static void draw_one_ctrl(MacVM *vm, MacCtrl *c)
 {
 	MacWin *mw;
 	S8Rect r;
 	int state;
+	char label[64];
 
 	if (!c || !c->used || !c->visible || vm->headless)
 		return;
 	mw = win_by_addr(vm, c->win_addr);
 	if (!mw || !mw->s8)
 		return;
+	sanitize_mac_text(c->title, label, sizeof(label), 1);
 	r = s8_rect(c->left, c->top, c->right - c->left, c->bottom - c->top);
 	state = (c->hilite == 255 ? S8_DISABLED : 0) |
 		(c->hilite && c->hilite != 255 ? S8_PRESSED : 0) |
 		(c->value ? S8_CHECKED : 0);
 	if (c->proc_id == 1)
-		s8_draw_checkbox(&mw->s8->surface, s8_theme(), r, c->title, state);
+		s8_draw_checkbox(&mw->s8->surface, s8_theme(), r, label, state);
 	else if (c->proc_id == 2)
-		s8_draw_radio(&mw->s8->surface, s8_theme(), r, c->title, state);
+		s8_draw_radio(&mw->s8->surface, s8_theme(), r, label, state);
 	else
-		s8_draw_button(&mw->s8->surface, s8_theme(), r, c->title, state);
+		s8_draw_button(&mw->s8->surface, s8_theme(), r, label, state);
 	s8_invalidate(mw->s8, r);
 }
 
@@ -1307,141 +1325,144 @@ void vm_pump_events(MacVM *vm, int timeout_ms)
 {
 	S8Event ev;
 	MacEvent me;
+	int n = 0;
 
 	if (vm->headless)
 		return;
 	s8_update();
-	if (!s8_next_event(&ev, timeout_ms))
-		return;
-	memset(&me, 0, sizeof(me));
-	me.when = vm_ticks();
-	me.h = vm->mouse_gx;
-	me.v = vm->mouse_gy;
-	vm->cur_mods = s8_mods_to_mac(ev.mods);
-	me.modifiers = vm->cur_mods;
-
-	switch (ev.type) {
-	case S8_EV_MOUSE_DOWN:
-		vm->mouse_down = 1;
-		vm->mouse_gx = (int16_t)ev.gx;
-		vm->mouse_gy = (int16_t)ev.gy;
-		me.what = 1;	/* mouseDown */
+	while (n < 32 && !vm->cpu.halted && s8_next_event(&ev, timeout_ms)) {
+		timeout_ms = 0;
+		n++;
+		memset(&me, 0, sizeof(me));
+		me.when = vm_ticks();
 		me.h = vm->mouse_gx;
 		me.v = vm->mouse_gy;
-		push_ev(vm, &me);
-		break;
-	case S8_EV_MOUSE_UP:
-		vm->mouse_down = 0;
-		vm->mouse_gx = (int16_t)ev.gx;
-		vm->mouse_gy = (int16_t)ev.gy;
-		me.what = 2;	/* mouseUp */
-		me.h = vm->mouse_gx;
-		me.v = vm->mouse_gy;
-		push_ev(vm, &me);
-		break;
-	case S8_EV_MOUSE_MOVE:
-		vm->mouse_gx = (int16_t)ev.gx;
-		vm->mouse_gy = (int16_t)ev.gy;
-		break;
-	case S8_EV_KEY: {
-		unsigned ch = ev.ch;
+		vm->cur_mods = s8_mods_to_mac(ev.mods);
+		me.modifiers = vm->cur_mods;
 
-		if (!ch) {
-			if (ev.key == S8_KEY_RETURN || ev.key == S8_KEY_ENTER)
-				ch = '\r';
-			else if (ev.key == S8_KEY_BACKSPACE)
-				ch = 8;
-			else if (ev.key == S8_KEY_TAB)
-				ch = '\t';
-			else if (ev.key == S8_KEY_ESCAPE)
-				ch = 27;
-			else if (ev.key == S8_KEY_LEFT)
-				ch = 28;
-			else if (ev.key == S8_KEY_RIGHT)
-				ch = 29;
-			else if (ev.key == S8_KEY_UP)
-				ch = 30;
-			else if (ev.key == S8_KEY_DOWN)
-				ch = 31;
+		switch (ev.type) {
+		case S8_EV_MOUSE_DOWN:
+			vm->mouse_down = 1;
+			vm->mouse_gx = (int16_t)ev.gx;
+			vm->mouse_gy = (int16_t)ev.gy;
+			me.what = 1;	/* mouseDown */
+			me.h = vm->mouse_gx;
+			me.v = vm->mouse_gy;
+			push_ev(vm, &me);
+			break;
+		case S8_EV_MOUSE_UP:
+			vm->mouse_down = 0;
+			vm->mouse_gx = (int16_t)ev.gx;
+			vm->mouse_gy = (int16_t)ev.gy;
+			me.what = 2;	/* mouseUp */
+			me.h = vm->mouse_gx;
+			me.v = vm->mouse_gy;
+			push_ev(vm, &me);
+			break;
+		case S8_EV_MOUSE_MOVE:
+			vm->mouse_gx = (int16_t)ev.gx;
+			vm->mouse_gy = (int16_t)ev.gy;
+			break;
+		case S8_EV_KEY: {
+			unsigned ch = ev.ch;
+
+			if (!ch) {
+				if (ev.key == S8_KEY_RETURN || ev.key == S8_KEY_ENTER)
+					ch = '\r';
+				else if (ev.key == S8_KEY_BACKSPACE)
+					ch = 8;
+				else if (ev.key == S8_KEY_TAB)
+					ch = '\t';
+				else if (ev.key == S8_KEY_ESCAPE)
+					ch = 27;
+				else if (ev.key == S8_KEY_LEFT)
+					ch = 28;
+				else if (ev.key == S8_KEY_RIGHT)
+					ch = 29;
+				else if (ev.key == S8_KEY_UP)
+					ch = 30;
+				else if (ev.key == S8_KEY_DOWN)
+					ch = 31;
+			}
+			me.what = ev.repeat ? 5 : 3;	/* autoKey / keyDown */
+			me.message = ch & 0xFFu;
+			push_ev(vm, &me);
+			/* System 8 delivers key presses without key-release events;
+			 * schedule a matching keyUp 6 ticks (~100ms) later so classic
+			 * games using GetOSEvent(keyUpMask) release the held action. */
+			vm->pending_keyup_msg = me.message;
+			vm->pending_keyup_tick = vm_ticks() + 6u;
+			break;
 		}
-		me.what = ev.repeat ? 5 : 3;	/* autoKey / keyDown */
-		me.message = ch & 0xFFu;
-		push_ev(vm, &me);
-		/* System 8 delivers key presses without key-release events;
-		 * schedule a matching keyUp 6 ticks (~100ms) later so classic
-		 * games using GetOSEvent(keyUpMask) release the held action. */
-		vm->pending_keyup_msg = me.message;
-		vm->pending_keyup_tick = vm_ticks() + 6u;
-		break;
-	}
-	case S8_EV_MENU:
-		vm->pending_menu = ((uint32_t)ev.menu << 16) | (ev.item & 0xFFFFu);
-		vm->pending_part = 1;		/* inMenuBar */
-		vm->pending_win = 0;
-		me.what = 1;
-		me.h = 40;
-		me.v = 10;
-		push_ev(vm, &me);
-		break;
-	case S8_EV_CLOSE: {
-		MacWin *mw = win_by_s8(vm, ev.window);
-
-		if (mw) {
-			vm->pending_part = 6;	/* inGoAway */
-			vm->pending_win = mw->guest_addr;
+		case S8_EV_MENU:
+			vm->pending_menu = ((uint32_t)ev.menu << 16) | (ev.item & 0xFFFFu);
+			vm->pending_part = 1;		/* inMenuBar */
+			vm->pending_win = 0;
 			me.what = 1;
+			me.h = 40;
+			me.v = 10;
 			push_ev(vm, &me);
-		}
-		break;
-	}
-	case S8_EV_SIZED: {
-		MacWin *mw = win_by_s8(vm, ev.window);
+			break;
+		case S8_EV_CLOSE: {
+			MacWin *mw = win_by_s8(vm, ev.window);
 
-		if (mw && mw->s8) {
-			vm_wr_rect(vm, mw->guest_addr + GP_PORTRECT, 0, 0,
-				   (int16_t)mw->s8->h, (int16_t)mw->s8->w);
-			s8_fill(&mw->s8->surface,
-				s8_rect(0, 0, mw->s8->w, mw->s8->h), S8_WHITE);
-			mw->needs_update = 1;
+			if (mw) {
+				vm->pending_part = 6;	/* inGoAway */
+				vm->pending_win = mw->guest_addr;
+				me.what = 1;
+				push_ev(vm, &me);
+			}
+			break;
 		}
-		break;
-	}
-	case S8_EV_ACTIVE:
-	case S8_EV_IDLE: {
-		MacWin *mw = win_by_s8(vm, ev.window);
+		case S8_EV_SIZED: {
+			MacWin *mw = win_by_s8(vm, ev.window);
 
-		if (mw) {
-			if (ev.type == S8_EV_ACTIVE)
-				vm->front_win = mw->guest_addr;
-			me.what = 8;		/* activateEvt */
-			me.message = mw->guest_addr;
-			if (ev.type == S8_EV_ACTIVE)
-				me.modifiers |= 1;
-			push_ev(vm, &me);
+			if (mw && mw->s8) {
+				vm_wr_rect(vm, mw->guest_addr + GP_PORTRECT, 0, 0,
+					   (int16_t)mw->s8->h, (int16_t)mw->s8->w);
+				s8_fill(&mw->s8->surface,
+					s8_rect(0, 0, mw->s8->w, mw->s8->h), S8_WHITE);
+				mw->needs_update = 1;
+			}
+			break;
 		}
-		break;
-	}
-	case S8_EV_LOOK: {
-		int i;
+		case S8_EV_ACTIVE:
+		case S8_EV_IDLE: {
+			MacWin *mw = win_by_s8(vm, ev.window);
 
-		for (i = 0; i < MAC_MAX_WINDOWS; i++)
-			if (vm->wins[i].used && vm->wins[i].visible)
-				vm->wins[i].needs_update = 1;
-		break;
-	}
-	case S8_EV_CLASSIC:
-		vm->sys_ver = s8_classic()->sys_ver;
-		if (!s8_classic()->enabled) {
-			vm->cpu.halted = 1;
-			vm->cpu.exit_code = 0;
+			if (mw) {
+				if (ev.type == S8_EV_ACTIVE)
+					vm->front_win = mw->guest_addr;
+				me.what = 8;		/* activateEvt */
+				me.message = mw->guest_addr;
+				if (ev.type == S8_EV_ACTIVE)
+					me.modifiers |= 1;
+				push_ev(vm, &me);
+			}
+			break;
 		}
-		break;
-	case S8_EV_APP:
-		if (ev.what == S8_AE_QUIT) {
-			vm->cpu.halted = 1;
-			vm->cpu.exit_code = 0;
+		case S8_EV_LOOK: {
+			int i;
+
+			for (i = 0; i < MAC_MAX_WINDOWS; i++)
+				if (vm->wins[i].used && vm->wins[i].visible)
+					vm->wins[i].needs_update = 1;
+			break;
 		}
-		break;
+		case S8_EV_CLASSIC:
+			vm->sys_ver = s8_classic()->sys_ver;
+			if (!s8_classic()->enabled) {
+				vm->cpu.halted = 1;
+				vm->cpu.exit_code = 0;
+			}
+			break;
+		case S8_EV_APP:
+			if (ev.what == S8_AE_QUIT) {
+				vm->cpu.halted = 1;
+				vm->cpu.exit_code = 0;
+			}
+			break;
+		}
 	}
 	if (vm->pending_keyup_tick && vm_ticks() >= vm->pending_keyup_tick) {
 		MacEvent ku;
@@ -1456,6 +1477,7 @@ void vm_pump_events(MacVM *vm, int timeout_ms)
 		vm->pending_keyup_tick = 0;
 		push_ev(vm, &ku);
 	}
+	vm_sync_lowmem(vm);
 }
 
 /* ---- VBL Task Queue (_VInstall / _VRemove) ---- */
@@ -1577,7 +1599,7 @@ static void draw_dlg_text_box(S8Surface *s, S8Rect r, const S8Font *f,
 	int y = r.y + f->ascent;
 	int lh = s8_font_height(f) + 2;
 
-	snprintf(copy, sizeof(copy), "%s", text);
+	sanitize_mac_text(text, copy, sizeof(copy), 0);
 	s8_clip(s, r);
 	while ((line = strsep(&p, "\r\n"))) {
 		if (y - f->ascent >= r.y + r.h)
@@ -2369,8 +2391,14 @@ static void exec_os_trap(MacVM *vm, uint16_t op)
 		return;
 	}
 	case 0x3B: /* _Delay */
-		if (!vm->headless && c->a[0] && c->a[0] < 600)
-			usleep(c->a[0] * 16667u);
+		if (!vm->headless && c->a[0] && c->a[0] < 600) {
+			uint32_t end = vm_ticks() + c->a[0];
+
+			while (!vm->cpu.halted && (int32_t)(end - vm_ticks()) > 0) {
+				vm_run_vbls(vm);
+				vm_pump_events(vm, 16);
+			}
+		}
 		c->d[0] = vm_ticks();
 		return;
 	case 0x3C: /* _CmpString */
@@ -3657,11 +3685,19 @@ void mac_trap(MacVM *vm, uint16_t op)
 			/* Window S8Surface -> Offscreen 1-bpp. */
 			MacWin *smw = win_by_addr(vm, src_b >= GP_PORTBITS
 						      ? src_b - GP_PORTBITS : 0);
-			S8Surface *ss;
+			MacWin *fmw = win_by_addr(vm, vm->front_win);
+			S8Surface *ss, *fs;
+			int dx = 0, dy = 0;
 
 			if (!smw)
 				smw = cur_win(vm);
 			ss = (smw && smw->s8) ? &smw->s8->surface : 0;
+			fs = (fmw && fmw != smw && fmw->visible && fmw->s8 &&
+			      smw && smw->s8) ? &fmw->s8->surface : 0;
+			if (fs) {
+				dx = smw->s8->x - fmw->s8->x;
+				dy = smw->s8->y - fmw->s8->y;
+			}
 			if (ss && !s8_rect_empty(dr8) && !s8_rect_empty(sr8)) {
 				S8Rect clip = s8_rect_intersect(dr8, dbm.clip);
 				int x, y;
@@ -3675,11 +3711,19 @@ void mac_trap(MacVM *vm, uint16_t op)
 						continue;
 					for (x = clip.x; x < clip.x + clip.w; x++) {
 						int sx = sr8.x + (int)((long long)(x - dr8.x) * sr8.w / dr8.w);
+						uint8_t pix;
 						int bit;
 
 						if (sx < 0 || sx >= ss->w)
 							continue;
-						bit = ss->pixels[sy * ss->stride + sx] != S8_WHITE;
+						if (fs && sx + dx >= 0 && sx + dx < fs->w &&
+						    sy + dy >= 0 && sy + dy < fs->h)
+							pix = fs->pixels[(sy + dy) * fs->stride + (sx + dx)];
+						else
+							pix = ss->pixels[sy * ss->stride + sx];
+						bit = ((int)s8_palette[pix][0] +
+						       (int)s8_palette[pix][1] +
+						       (int)s8_palette[pix][2]) < 384;
 						bm1_apply_bit(vm, &dbm, x, y, bit, mode & 7);
 					}
 				}
@@ -4120,6 +4164,8 @@ void mac_trap(MacVM *vm, uint16_t op)
 		ret_bool(vm, vm->mouse_down);
 		break;
 	case 0xA975: /* _TickCount() -> uint32 */
+		vm_run_vbls(vm);
+		vm_pump_events(vm, 0);
 		ret32(vm, vm_ticks());
 		break;
 	case 0xA976: /* _GetKeys(keyMap.L) */ {

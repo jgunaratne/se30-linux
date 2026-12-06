@@ -517,6 +517,7 @@ void quit_now(int status)
 {
 	char path[sizeof(socket_path) + 8];
 
+	sound_close();
 	screen_close();
 	input_close();
 	unlink(socket_path);
@@ -538,6 +539,7 @@ static void say_welcome(Client *c)
 	m.theme = theme;
 	m.classic = classic_cfg;
 	m.classic_running = classic_running_count();
+	m.sound = sound_cfg;
 	client_send(c, &m);
 }
 
@@ -795,6 +797,28 @@ static int handle(Client *c, const char *buf, int n, int fd)
 		classic_set(&m->cfg, m->action);
 		break;
 	}
+	case S8_C_SOUND_SET: {
+		S8SoundSet m;
+
+		NEED(S8SoundSet);
+		memcpy(&m, buf, sizeof(m));
+		m.cfg.alert[sizeof(m.cfg.alert) - 1] = 0;
+		sound_set(&m.cfg, m.action);
+		break;
+	}
+	case S8_C_SOUND_LIST:
+		sound_list_send(c);
+		break;
+	case S8_C_SOUND_PLAY: {
+		S8SoundPlay m;
+
+		NEED(S8SoundPlay);
+		memcpy(&m, buf, sizeof(m));
+		m.name[sizeof(m.name) - 1] = 0;
+		if (!sound_play(m.name))
+			menu_flash_bar();
+		break;
+	}
 	default:
 		LOG("%s: unknown message %d", c->name, h->type);
 		break;
@@ -991,6 +1015,7 @@ static int until(uint32_t when, uint32_t now)
 int main(int argc, char **argv)
 {
 	const char *fb_spec = getenv("S8_FB");
+	const char *audio_spec = getenv("S8_AUDIO");
 	const char *root = getenv("S8_ROOT");
 	char ctl_path[sizeof(socket_path) + 8];
 	int use_input = 1;
@@ -1002,6 +1027,8 @@ int main(int argc, char **argv)
 	for (i = 1; i < argc; i++) {
 		if (!strcmp(argv[i], "-fb") && i + 1 < argc)
 			fb_spec = argv[++i];
+		else if (!strcmp(argv[i], "-audio") && i + 1 < argc)
+			audio_spec = argv[++i];
 		else if (!strcmp(argv[i], "-root") && i + 1 < argc)
 			root = argv[++i];
 		else if (!strcmp(argv[i], "-socket") && i + 1 < argc)
@@ -1012,9 +1039,9 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[i], "-noinput"))
 			use_input = 0;
 		else {
-			fprintf(stderr, "usage: %s [-fb SPEC] [-root DIR] "
-				"[-socket PATH] [-nofinder] [-noinput]\n",
-				argv[0]);
+			fprintf(stderr, "usage: %s [-fb SPEC] [-audio SPEC] "
+				"[-root DIR] [-socket PATH] [-nofinder] "
+				"[-noinput]\n", argv[0]);
 			return 2;
 		}
 	}
@@ -1028,7 +1055,9 @@ int main(int argc, char **argv)
 	signal(SIGTERM, on_signal);
 	signal(SIGHUP, on_signal);
 
+	sound_open(audio_spec, fb_spec);
 	if (screen_open(fb_spec)) {
+		sound_close();
 		LOG("no screen to draw on");
 		return 1;
 	}
@@ -1037,7 +1066,8 @@ int main(int argc, char **argv)
 	signal(SIGABRT, on_crash);
 	signal(SIGFPE, on_crash);
 	signal(SIGILL, on_crash);
-	LOG("screen: %s; disk: %s", screen_describe(), s8_root);
+	LOG("screen: %s; sound: %s; disk: %s", screen_describe(),
+	    sound_describe(), s8_root);
 
 	listen_fd = listen_at(socket_path, SOCK_SEQPACKET);
 	if (listen_fd < 0) {

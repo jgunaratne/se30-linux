@@ -103,15 +103,16 @@ def main(argv: list[str]) -> int:
     fail("an ext2 filesystem's name is at most 16 bytes")
 
   start, blocks = linux_partition(disk)
-  kilobytes = blocks * SECTOR // 1024
+  fs_blocks = blocks * SECTOR // 4096
   with tempfile.NamedTemporaryFile(suffix=".ext2", dir=disk.parent) as image:
-    # Plain ext2 as the kernel's ext2 driver knows it: none of the
-    # features that came later, and no space kept back for root.
+    # Plain ext2 as the kernel's ext2 driver knows it: 4 KB blocks match
+    # m68k PAGE_SIZE so sparse ELF gaps never split a page across two
+    # mac_esp scatter-gather reads, and no space is kept back for root.
     result = subprocess.run(
-        [tool("mke2fs"), "-q", "-F", "-t", "ext2", "-b", "1024", "-m", "0",
+        [tool("mke2fs"), "-q", "-F", "-t", "ext2", "-b", "4096", "-m", "0",
          "-I", "128", "-O", "^resize_inode,^dir_index,^ext_attr",
          "-E", "root_owner=0:0", "-L", name, "-d", str(folder),
-         image.name, str(kilobytes)],
+         image.name, str(fs_blocks)],
         capture_output=True, text=True, check=False)
     if result.returncode:
       fail(f"mke2fs failed:\n{result.stderr.strip()}")
@@ -126,7 +127,7 @@ def main(argv: list[str]) -> int:
   # Not through links: the ones for BusyBox lead out of the folder.
   used = sum(p.lstat().st_size for p in folder.rglob("*")
              if p.is_file() and not p.is_symlink())
-  print(f"  \"{name}\"    ext2, {kilobytes // 1024} MB at block {start}, "
+  print(f"  \"{name}\"    ext2, {fs_blocks * 4 // 1024} MB at block {start}, "
         f"{used // 1024} KB of files from {folder.name}/")
   return 0
 

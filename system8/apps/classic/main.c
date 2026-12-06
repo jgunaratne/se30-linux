@@ -106,7 +106,10 @@ static void draw(S8Window *w, S8Surface *s, S8Rect dirty)
 	int i;
 
 	s8_fill(s, dirty, t->face);
-	s8_icon(s, LEFT, 12, &s8_icon_classic);
+	if (t->mono)
+		s8_icon_mono(s, LEFT, 12, &s8_icon_classic, 0);
+	else
+		s8_icon(s, LEFT, 12, &s8_icon_classic);
 	s8_text(s, LEFT + 42, 24, font, "Mac OS Compatibility", t->text, 0);
 	if (!cfg->enabled)
 		snprintf(status, sizeof(status),
@@ -140,7 +143,12 @@ static void draw(S8Window *w, S8Surface *s, S8Rect dirty)
 		for (i = 0; i < nrunning && i < 2; i++) {
 			int y = well.y + 5 + i * 19;
 
-			s8_icon(s, well.x + 6, y, &s8_icon_classic_app_small);
+			if (t->mono)
+				s8_icon_mono(s, well.x + 6, y,
+					     &s8_icon_classic_app_small, 0);
+			else
+				s8_icon(s, well.x + 6, y,
+					&s8_icon_classic_app_small);
 			s8_text_fit(s, well.x + 26, y + 12, well.w - 34, small,
 				    running_names[i], t->window_text, 0);
 		}

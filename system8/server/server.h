@@ -8,6 +8,7 @@
  *   input.c   the mouse and the keyboard
  *   wm.c      windows: their order, frames and what the mouse does to them
  *   menu.c    the menu bar and its menus
+ *   sound.c   alert sounds and volume (Apple Sound Chip, host, WAV capture)
  *   control.c the back door the tests come in by
  */
 #ifndef S8_SERVER_H
@@ -215,6 +216,19 @@ void menu_tick(uint32_t now);
 int menu_next_tick(uint32_t now);
 void menu_flash_bar(void);
 int menu_list(char *out, int room);	/* for the tests */
+
+/* ---- sound.c ---- */
+extern S8SoundCfg sound_cfg;
+
+void sound_open(const char *spec, const char *fb_spec);
+void sound_close(void);
+const char *sound_describe(void);
+void sound_rescan(void);
+void sound_list_send(Client *to);
+int sound_play(const char *name);	/* 1: audio played; 0: flash menu bar */
+void sound_set(const S8SoundCfg *cfg, int action);
+int sound_status(char *out, int room);
+int sound_list_text(char *out, int room);
 
 /* ---- control.c ---- */
 int control_open(const char *path);

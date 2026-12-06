@@ -332,3 +332,41 @@ void s8_icon_shape(S8Surface *s, int x, int y, const S8Icon *icon, int color)
 {
 	draw_icon(s, x, y, icon, 0, color);
 }
+
+PLAIN_LOOPS void s8_icon_mono(S8Surface *s, int x, int y, const S8Icon *icon,
+			      int invert)
+{
+	S8Rect r = s8_rect_intersect(s8_rect(x, y, icon->w, icon->h), s->clip);
+	int stride = (icon->w + 7) / 8;
+	uint8_t fg = invert ? S8_WHITE : S8_BLACK;
+	uint8_t bg = invert ? S8_BLACK : S8_WHITE;
+	int ix, iy, end;
+
+	if (!icon->mono) {
+		draw_icon(s, x, y, icon, 0, -1);
+		return;
+	}
+	for (iy = r.y - y; iy < r.y - y + r.h; iy++) {
+		const uint8_t *mask = icon->mask + iy * stride;
+		const uint8_t *mono = icon->mono + iy * stride;
+		uint8_t *dst = s->pixels + (y + iy) * s->stride + x;
+
+		ix = r.x - x;
+		end = ix + r.w;
+		while (ix < end) {
+			unsigned bits = mask[ix >> 3];
+
+			if (!(ix & 7) && ix + 8 <= end && !bits) {
+				ix += 8;
+				continue;
+			}
+			if (bits & (0x80 >> (ix & 7))) {
+				unsigned bit = mono[ix >> 3] &
+					       (0x80 >> (ix & 7));
+
+				dst[ix] = bit ? fg : bg;
+			}
+			ix++;
+		}
+	}
+}

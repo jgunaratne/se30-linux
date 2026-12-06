@@ -10,9 +10,11 @@ colors
   e EEEEEE      ; bright platinum highlight
   c CCCCCC      ; main platinum body
   a AAAAAA      ; mid-dark platinum bevel
-  8 888888      ; dark gray shadow / recess
-  5 555555      ; charcoal
-  2 222222      ; near-black (CRT screen)
+  8 888888 white ; dark gray shadow / recess
+  = 888888 black ; dark gray rule / stripe (crisp black in 1-bit)
+  - AAAAAA black ; mid-gray vent line (crisp black in 1-bit)
+  5 555555 white ; charcoal
+  2 222222 black ; near-black (CRT screen)
 
   ; Lavender system accent
   l CCCCFF      ; light lavender
@@ -24,10 +26,10 @@ colors
   y FFCC00      ; warm gold / caution yellow
   o CC9900      ; amber shadow
   p FFCC99      ; wood cone
-  r FF6666      ; coral / eraser pink
-  x FF3333      ; bright red highlight
-  R CC0000      ; stop sign red
-  k 990000      ; dark red shadow
+  r FF6666 white ; coral / eraser pink
+  x FF3333 black ; bright red highlight
+  R CC0000 black ; stop sign red
+  k 990000 black ; dark red shadow
 
   ; Greens / blues / teals
   G 99FF99      ; terminal phosphor green
@@ -35,9 +37,9 @@ colors
   m 66CCCC      ; aqua highlight
   T 339999      ; teal / mackerel back
   t 006666      ; deep teal
-  S 003366      ; deep navy / mackerel stripes
-  s 99CCCC      ; blue-silver sheen
-  B 3366CC      ; cobalt blue
+  S 003366 black ; deep navy / mackerel stripes
+  s 99CCCC white ; blue-silver sheen
+  B 3366CC black ; cobalt blue
 end
 
 ; ---- Applications ----------------------------------------------------------
@@ -254,11 +256,11 @@ icon appearance 32x32
 ................................
 ..############################..
 .#WWWWWWWWWWWWWWWWWWWWWWWWWWWa#.
-.#We#8888e#####e888888888888ca#.
+.#We#====e#####e============ca#.
 .#We#eeeee#WWe#eeeeeeeeeeeeeca#.
-.#We#8888e#Wce#e888888888888ca#.
+.#We#====e#Wce#e============ca#.
 .#We#eeeee#####eeeeeeeeeeeeeca#.
-.#We#88888888888888888888888ca#.
+.#We#=======================ca#.
 .#We########################ca#.
 .#Weeeeeeeeeeeeeeeeeeeeeeeeeca#.
 .#We#####e#####e#####e#####eca#.
@@ -269,13 +271,13 @@ icon appearance 32x32
 .#Weeeeeeeeeeeeeeeeeeeeeeeeeca#.
 .#Weeeeeeeeeeeeeeeeeeeeeeeeeca#.
 .#Wee#####################eeca#.
-.#Wee#888888#WWe#88888888#eeca#.
+.#Wee#======#WWe#========#eeca#.
 .#Wee#888888#Lce#88888888#eeca#.
 .#Wee#888888#####88888888#eeca#.
 .#Weeeeeeeeeeeeeeeeeeeeeeeeeca#.
 .#Weeeeeeeeeeeeeeeeeeeeeeeeeca#.
 .#Wee#####################eeca#.
-.#Wee#88888888888#WWe#888#eeca#.
+.#Wee#===========#WWe#===#eeca#.
 .#Wee#88888888888#Lce#888#eeca#.
 .#Wee#88888888888#####888#eeca#.
 .#Weeeeeeeeeeeeeeeeeeeeeeeeeca#.
@@ -287,16 +289,16 @@ icon appearance 32x32
 icon appearance_small 16x16
 ................
 .##############.
-#W#88e###e888ca#
+#W#==e###e===ca#
 #W#eee#W#eeeeea#
-#W#888###8888ca#
+#W#===###====ca#
 #W############a#
 #W#ll#TT#yy#eca#
 #W#Lv#Tt#yo#eca#
 #W############a#
 #Weeeeeeeeeeeca#
 #We###Wce####ca#
-#We#88###888#ca#
+#We#==###===#ca#
 #Weeeeeeeeeeeca#
 #Waaaaaaaaaaaa8#
 .##############.
@@ -351,6 +353,58 @@ icon classic_small 16x16
 ..#8888888888#..
 ..#Wcccccccc8#..
 ..############..
+................
+................
+
+icon sound 32x32
+................................
+................................
+................##..............
+...............#W#..............
+..............#We#....##........
+.............#Wec#.....#L#......
+............#Wecc#......#L#.....
+...........#Weccc#..##...#L#....
+..........#Wecccc#...#L#..#L#...
+...#######Weccccc#....#L#..#v#..
+..#WWWWWW#ecccccc#..#..#L#..#v#.
+..#Weeeee#ecccccc#...#..#v#..#v#
+..#Wccccc#ecccccc#...#..#v#..#v#
+..#Wccccc#ecccccc#...#..#v#..#v#
+..#Wccccc#ecccccc#...#..#v#..#v#
+..#Wccccc#ecccccc#...#..#v#..#v#
+..#Wccccc#ecccccc#...#..#v#..#v#
+..#Wccccc#ecccccc#...#..#v#..#v#
+..#Wccccc#ecccccc#...#..#v#..#v#
+..#Wccccc#ecccccc#...#..#v#..#v#
+..#Waaaaa#acccccc#..#..#v#..#v#.
+...#######acccccc#....#v#..#v#..
+..........#aacccc#...#v#..#v#...
+...........#aaccc#..##...#v#....
+............#aacc#......#v#.....
+.............#aac#.....#v#......
+..............#a8#....##........
+...............#8#..............
+................##..............
+................................
+................................
+................................
+
+icon sound_small 16x16
+................
+.......#........
+......##...#....
+.....#e#....#...
+..####c#.#...#..
+.#Wcc#c#..#...#.
+.#Wcc#c#..#...#.
+.#Wcc#c#..#...#.
+.#Wcc#c#..#...#.
+.#Waa#c#..#...#.
+..####a#.#...#..
+.....#8#....#...
+......##...#....
+.......#........
 ................
 ................
 
@@ -577,11 +631,11 @@ icon mac_se30 40x44
 ....#WeerBeeeeeeeeeee8eWWW###WW#eca#....
 ....#Weeeeeeeeeeeeeee8WWWWWWWWWWeca#....
 ....#Weeeeeeeeeeeeeeeeeeeeeeeeeeeca#....
-....#Weeaaaaaaaaaaaaaaaaaaaaaaaaaca#....
+....#Wee-------------------------ca#....
 ....#Weeeeeeeeeeeeeeeeeeeeeeeeeeeca#....
-....#Weeaaaaaaaaaaaaaaaaaaaaaaaaaca#....
+....#Wee-------------------------ca#....
 ....#Weeeeeeeeeeeeeeeeeeeeeeeeeeeca#....
-....#Weeaaaaaaaaaaaaaaaaaaaaaaaaaca#....
+....#Wee-------------------------ca#....
 ....#Weeeeeeeeeeeeeeeeeeeeeeeeeeeca#....
 ....#Wccccccccccccccccccccccccccca8#....
 .....##############################.....
@@ -598,12 +652,12 @@ icon mac_se30 40x44
 
 colors
   . none
-  g 339933      ; classic rainbow Apple green
-  y FFCC00      ; gold yellow
-  o FF6600      ; orange
-  r CC0000      ; crimson red
-  p 993399      ; purple
-  b 0099CC      ; sky blue
+  g 339933 black ; classic rainbow Apple green
+  y FFCC00 black ; gold yellow
+  o FF6600 black ; orange
+  r CC0000 black ; crimson red
+  p 993399 black ; purple
+  b 0099CC black ; sky blue
 end
 
 icon apple_menu 11x15

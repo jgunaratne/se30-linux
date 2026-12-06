@@ -15,6 +15,7 @@
 #   System Folder/System      the window server
 #   System Folder/Finder
 #   System Folder/Apple Menu Items/...
+#   System Folder/Sounds/...  alert sounds (22257 Hz 8-bit mono WAV)
 #   Applications/...
 #   Documents/, Read Me       from system8/volume
 #
@@ -56,8 +57,14 @@ V=$PROJ/build/system8/volume-$TARGET${SAN:+-san}
 [ $TARGET = m68k ] && V=$PROJ/build/system8/volume
 rm -rf "$V"
 mkdir -p "$V/System Folder/Apple Menu Items" "$V/System Folder/Preferences" \
-         "$V/Applications" "$V/Documents" "$V/.Trash"
+         "$V/System Folder/Sounds" "$V/Applications" "$V/Documents" "$V/.Trash"
 cp -a "$SRC/volume/." "$V/"
+if [ -d "$SRC/sounds" ]; then
+  for wav in "$SRC"/sounds/*.wav; do
+    [ -f "$wav" ] || continue
+    install -m 644 "$wav" "$V/System Folder/Sounds/$(basename "$wav")"
+  done
+fi
 
 install -m 755 "$O/bin/WindowServer" "$V/System Folder/System"
 install -m 755 "$O/bin/Finder" "$V/System Folder/Finder"

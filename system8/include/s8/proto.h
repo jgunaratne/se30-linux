@@ -18,7 +18,7 @@
 
 #include "s8/theme.h"
 
-#define S8_PROTO_VERSION	4
+#define S8_PROTO_VERSION	5
 #define S8_SOCKET_ENV		"S8_SOCKET"
 #define S8_SOCKET_DEFAULT	"/tmp/.system8"
 #define S8_MAX_MSG		8192
@@ -129,6 +129,26 @@ typedef struct {
 	uint16_t sys_ver;	/* Mac OS version reported to Gestalt */
 } S8ClassicCfg;
 
+/* Sound settings: classic Macintosh 0..7 speaker volume and alert sound. */
+#define S8_SOUND_VOL_MIN	0
+#define S8_SOUND_VOL_MAX	7
+#define S8_SOUND_VOL_DEFAULT	5
+#define S8_SOUND_NAME_MAX	32
+#define S8_SOUNDS_MAX		24
+
+enum {
+	S8_SOUND_APPLY,		/* update volume / mute / alert sound */
+	S8_SOUND_PREVIEW,	/* update settings and play the alert sound */
+};
+
+typedef struct {
+	uint8_t volume;			/* 0 (mute) .. 7 (loudest) */
+	uint8_t muted;			/* 1 if muted */
+	uint8_t hw_available;		/* 1 if audio output backend is active */
+	uint8_t pad;
+	char alert[S8_SOUND_NAME_MAX];	/* selected alert sound name */
+} S8SoundCfg;
+
 /* ---- from a program to the server ---- */
 enum {
 	S8_C_HELLO = 1,
@@ -155,6 +175,9 @@ enum {
 	S8_C_SCRAP_SET,		/* S8Scrap: put text on the clipboard */
 	S8_C_SCRAP_GET,		/* S8Header alone; answered by S8_S_SCRAP */
 	S8_C_CLASSIC_SET,	/* S8ClassicSet */
+	S8_C_SOUND_SET,		/* S8SoundSet */
+	S8_C_SOUND_LIST,	/* S8Header alone; answered by S8_S_SOUND_LIST */
+	S8_C_SOUND_PLAY,	/* S8SoundPlay */
 };
 
 /* ---- from the server to a program ---- */
@@ -171,6 +194,8 @@ enum {
 	S8_S_APPS,		/* S8Apps */
 	S8_S_SCRAP,		/* S8Scrap */
 	S8_S_CLASSIC,		/* S8ClassicState */
+	S8_S_SOUND,		/* S8SoundState */
+	S8_S_SOUND_LIST,	/* S8SoundList */
 };
 
 typedef struct {
@@ -191,6 +216,7 @@ typedef struct {
 	S8ClassicCfg classic;
 	uint16_t classic_running;
 	uint16_t pad;
+	S8SoundCfg sound;
 } S8Welcome;
 
 typedef struct {
@@ -434,5 +460,29 @@ typedef struct {
 	uint16_t running;		/* classic apps currently running */
 	uint16_t pad;
 } S8ClassicState;
+
+typedef struct {
+	S8Header hdr;
+	S8SoundCfg cfg;
+	uint16_t action;		/* S8_SOUND_* */
+	uint16_t pad;
+} S8SoundSet;
+
+typedef struct {
+	S8Header hdr;
+	S8SoundCfg cfg;
+} S8SoundState;
+
+typedef struct {
+	S8Header hdr;
+	char name[S8_SOUND_NAME_MAX];	/* empty: play current alert sound */
+} S8SoundPlay;
+
+typedef struct {
+	S8Header hdr;
+	uint16_t count;
+	uint16_t pad;
+	char names[S8_SOUNDS_MAX][S8_SOUND_NAME_MAX];
+} S8SoundList;
 
 #endif

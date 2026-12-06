@@ -112,6 +112,65 @@ def build_vers(v: str) -> bytes:
   return bytes([1, 0, 0x80, 0, 0, 0]) + pstr(v) + pstr(v)
 
 
+ICON_CLUT4 = {
+    ".": None,  # transparent
+    "w": 0,     # white
+    "y": 1,     # yellow
+    "o": 2,     # orange
+    "r": 3,     # red
+    "p": 4,     # magenta
+    "v": 5,     # purple
+    "b": 6,     # blue
+    "c": 7,     # cyan
+    "g": 8,     # green
+    "G": 9,     # dark green
+    "n": 10,    # brown
+    "t": 11,    # tan
+    "l": 12,    # light gray
+    "m": 13,    # medium gray
+    "d": 14,    # dark gray
+    "#": 15,    # black
+}
+
+
+def build_icon_resources(creator: str, name: str,
+                         rows: list[str]) -> list[tuple[str, int, str, bytes]]:
+  """Builds authentic BNDL, FREF, ICN# (1-bpp + mask) and icl4 (4-bit color)."""
+  assert len(rows) == 32 and all(len(r) == 32 for r in rows), "icon must be 32x32"
+  mono = bytearray(128)
+  mask = bytearray(128)
+  icl4 = bytearray(512)
+  for y, row in enumerate(rows):
+    for x, ch in enumerate(row):
+      idx = ICON_CLUT4[ch]
+      bit = 0x80 >> (x & 7)
+      if idx is not None:
+        mask[y * 4 + (x >> 3)] |= bit
+        if idx in (3, 5, 6, 9, 10, 14, 15):
+          mono[y * 4 + (x >> 3)] |= bit
+        val = idx
+      else:
+        val = 0
+      if (x & 1) == 0:
+        icl4[y * 16 + (x >> 1)] |= (val << 4)
+      else:
+        icl4[y * 16 + (x >> 1)] |= val
+
+  # BNDL 128: owner(4), ownerID(2)=0, numTypes-1(2)=1,
+  # 'ICN#' count-1(0) local(0)->res(128), 'FREF' count-1(0) local(0)->res(128).
+  bndl = (fourcc(creator) + struct.pack(">HH", 0, 1) +
+          fourcc("ICN#") + struct.pack(">HHH", 0, 0, 128) +
+          fourcc("FREF") + struct.pack(">HHH", 0, 0, 128))
+  fref = fourcc("APPL") + struct.pack(">HB", 0, 0)
+  return [
+      (creator, 0, "", pstr(name)),
+      ("BNDL", 128, "", bndl),
+      ("FREF", 128, "", fref),
+      ("ICN#", 128, "", bytes(mono) + bytes(mask)),
+      ("icl4", 128, "", bytes(icl4)),
+  ]
+
+
 def pack_resource_fork(resources: list[tuple[str, int, str, bytes]]) -> bytes:
   """Assembles an authentic Macintosh Resource Fork from (type, id, name, data)."""
   by_type: dict[str, list[tuple[int, str, bytes]]] = {}
@@ -252,6 +311,9 @@ def main(argv: list[str]) -> int:
     resources.append(("STR#", sl["id"], "", build_str_list(sl["strings"])))
   if "version" in spec:
     resources.append(("vers", 1, "", build_vers(spec["version"])))
+  if "icon" in spec:
+    resources.extend(build_icon_resources(spec["creator"], spec["name"],
+                                          spec["icon"]))
 
   rsrc = pack_resource_fork(resources)
   macbin = pack_macbinary(spec["name"], "APPL", spec["creator"], b"", rsrc)

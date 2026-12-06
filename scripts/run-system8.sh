@@ -35,6 +35,8 @@
 #          and white as an SE/30's screen is, but QEMU's window shows it
 #          washed out, because no ROM has loaded the video card's palette:
 #          to see that look, choose Black & White in Appearance instead.
+#   AUDIO  QEMU audio backend (default auto: picks pipewire, pa, or sdl when
+#          an audio session is available, else none). Pass AUDIO=none to mute.
 set -euo pipefail
 . "$(dirname "$(readlink -f "$0")")/env.sh"
 
@@ -44,6 +46,7 @@ ROM=${ROM:-$PROJ/roms/qemu/quadra800.rom}
 MEM=${MEM:-16M}
 SIZE=${SIZE:-640x480x8}
 KEEP=${KEEP:-}
+AUDIO=${AUDIO:-auto}
 # QEMU's window is a module, unpacked beside QEMU by setup-host-tools.sh.
 MODULES=$PROJ/tools/host/usr/lib/x86_64-linux-gnu/qemu
 
@@ -57,10 +60,22 @@ a terminal on the desktop; over ssh, test/system8_qemu_test.py boots the
 same disk without a window and saves pictures of the screen."
 [ -f "$DISK" ] || die "no disk image at $DISK (run scripts/make-disk.sh system8)"
 
+if [ "$AUDIO" = auto ]; then
+  if [ -f "$MODULES/audio-pipewire.so" ] && [ -S "${XDG_RUNTIME_DIR:-}/pipewire-0" ]; then
+    AUDIO=pipewire
+  elif [ -f "$MODULES/audio-pa.so" ] && { [ -n "${PULSE_SERVER:-}" ] || [ -S "${XDG_RUNTIME_DIR:-}/pulse/native" ]; }; then
+    AUDIO=pa
+  elif [ -f "$MODULES/audio-sdl.so" ]; then
+    AUDIO=sdl
+  else
+    AUDIO=none
+  fi
+fi
+
 snapshot=on
 [ -z "$KEEP" ] || snapshot=off
 args=(-M q800 -m "$MEM" -name "System 8 on QEMU's Quadra 800"
-      -display gtk -audio none -nic user,model=dp83932 -g "$SIZE"
+      -display gtk -audio "$AUDIO" -nic user,model=dp83932 -g "$SIZE"
       -drive "file=$DISK,format=raw,if=none,id=hd0,snapshot=$snapshot"
       -device scsi-hd,scsi-id=0,drive=hd0)
 case $MODE in

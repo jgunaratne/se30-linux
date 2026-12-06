@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /* Classic 68k Macintosh binary container and resource fork parser. */
 #include <ctype.h>
+#include <dirent.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -562,4 +563,475 @@ int s8_mac_probe(const char *path, S8MacInfo *info_out)
 int s8_mac_is_app(const char *path)
 {
 	return s8_mac_probe(path, 0);
+}
+
+/* ---- Classic Macintosh Finder Icon extraction (BNDL / ICN# / icl4 / icl8) ---- */
+
+/* Standard Apple 4-bit icon CLUT (clut 4) mapped onto s8_palette (clut 8). */
+static const uint8_t mac_clut4_to_8[16] = {
+	0, 5, 23, 216, 32, 176, 236, 192,
+	227, 203, 137, 94, 43, 249, 252, 255,
+};
+
+void s8_mac_icon_rebind(S8MacIcon *ic)
+{
+	ic->large.w = 32;
+	ic->large.h = 32;
+	ic->large.pixels = ic->large_px;
+	ic->large.mask = ic->large_mask;
+	ic->large.mono = ic->large_mono;
+	ic->small.w = 16;
+	ic->small.h = 16;
+	ic->small.pixels = ic->small_px;
+	ic->small.mask = ic->small_mask;
+	ic->small.mono = ic->small_mono;
+}
+
+static int find_bndl_icon_id(const S8RsrcMap *map, uint32_t file_type,
+			     int16_t *id_out)
+{
+	uint32_t t_bndl = s8_fourcc('B', 'N', 'D', 'L');
+	uint32_t t_fref = s8_fourcc('F', 'R', 'E', 'F');
+	uint32_t t_icn = s8_fourcc('I', 'C', 'N', '#');
+	int n = s8_rsrc_count(map, t_bndl), k;
+
+	for (k = 1; k <= n; k++) {
+		const S8Rsrc *b = s8_rsrc_ind(map, t_bndl, k);
+		const uint8_t *icn_tab = 0, *fref_tab = 0;
+		uint16_t icn_cnt = 0, fref_cnt = 0, ntypes_m1, ti;
+		size_t pos = 8;
+
+		if (!b || b->size < 8)
+			continue;
+		ntypes_m1 = s8_be16(b->data + 6);
+		for (ti = 0; ti <= ntypes_m1 && pos + 6 <= b->size; ti++) {
+			uint32_t rt = s8_be32(b->data + pos);
+			uint16_t cnt = (uint16_t)(s8_be16(b->data + pos + 4) + 1);
+			size_t bytes = (size_t)cnt * 4u;
+
+			pos += 6;
+			if (pos + bytes > b->size)
+				break;
+			if (rt == t_icn) {
+				icn_tab = b->data + pos;
+				icn_cnt = cnt;
+			} else if (rt == t_fref) {
+				fref_tab = b->data + pos;
+				fref_cnt = cnt;
+			}
+			pos += bytes;
+		}
+		if (!icn_tab || !fref_tab)
+			continue;
+		for (ti = 0; ti < fref_cnt; ti++) {
+			int16_t fref_rid = (int16_t)s8_be16(fref_tab + ti * 4u + 2);
+			const S8Rsrc *fr = s8_rsrc_find(map, t_fref, fref_rid);
+			int16_t local_id;
+			uint16_t ii;
+
+			if (!fr || fr->size < 6)
+				continue;
+			if (s8_be32(fr->data) != file_type)
+				continue;
+			local_id = (int16_t)s8_be16(fr->data + 4);
+			for (ii = 0; ii < icn_cnt; ii++) {
+				int16_t lid = (int16_t)s8_be16(icn_tab + ii * 4u);
+
+				if (lid == local_id) {
+					*id_out = (int16_t)s8_be16(icn_tab + ii * 4u + 2);
+					return 0;
+				}
+			}
+		}
+	}
+	return -1;
+}
+
+static int has_icon_family(const S8RsrcMap *map, int16_t id)
+{
+	const S8Rsrc *r;
+
+	r = s8_rsrc_find(map, s8_fourcc('I', 'C', 'N', '#'), id);
+	if (r && r->size >= 256)
+		return 1;
+	r = s8_rsrc_find(map, s8_fourcc('i', 'c', 'l', '8'), id);
+	if (r && r->size >= 1024)
+		return 1;
+	r = s8_rsrc_find(map, s8_fourcc('i', 'c', 'l', '4'), id);
+	if (r && r->size >= 512)
+		return 1;
+	r = s8_rsrc_find(map, s8_fourcc('I', 'C', 'O', 'N'), id);
+	if (r && r->size >= 128)
+		return 1;
+	return 0;
+}
+
+static void mono_from_pixels(const uint8_t *px, uint8_t *mono, int w, int h)
+{
+	int stride = w / 8, x, y;
+
+	memset(mono, 0, (size_t)h * (size_t)stride);
+	for (y = 0; y < h; y++) {
+		for (x = 0; x < w; x++) {
+			uint8_t idx = px[y * w + x];
+			int lum = (int)s8_palette[idx][0] +
+				  (int)s8_palette[idx][1] +
+				  (int)s8_palette[idx][2];
+			if (lum < 384)
+				mono[y * stride + (x >> 3)] |=
+					(uint8_t)(0x80u >> (x & 7));
+		}
+	}
+}
+
+static void pixels_from_mono(const uint8_t *mono, uint8_t *px, int w, int h)
+{
+	int stride = w / 8, x, y;
+
+	for (y = 0; y < h; y++) {
+		for (x = 0; x < w; x++) {
+			int bit = (mono[y * stride + (x >> 3)] >>
+				   (7 - (x & 7))) & 1;
+			px[y * w + x] = bit ? S8_BLACK : S8_WHITE;
+		}
+	}
+}
+
+static void unpack_4bit_pixels(const uint8_t *src, uint8_t *px, int count)
+{
+	int i;
+
+	for (i = 0; i < count; i += 2) {
+		uint8_t b = src[i >> 1];
+
+		px[i] = mac_clut4_to_8[b >> 4];
+		px[i + 1] = mac_clut4_to_8[b & 0x0Fu];
+	}
+}
+
+static void fixup_icon_mask(uint8_t *mask, const uint8_t *mono, size_t nbytes)
+{
+	size_t i;
+	int any_mask = 0, any_mono = 0;
+
+	for (i = 0; i < nbytes; i++) {
+		if (mask[i])
+			any_mask = 1;
+		if (mono[i])
+			any_mono = 1;
+	}
+	if (!any_mask) {
+		if (any_mono)
+			memcpy(mask, mono, nbytes);
+		else
+			memset(mask, 0xFF, nbytes);
+		return;
+	}
+	for (i = 0; i < nbytes; i++)
+		mask[i] |= mono[i];
+}
+
+static int decode_icon_family(const S8RsrcMap *map, int16_t id, S8MacIcon *out)
+{
+	const S8Rsrc *icn = s8_rsrc_find(map, s8_fourcc('I', 'C', 'N', '#'), id);
+	const S8Rsrc *icl8 = s8_rsrc_find(map, s8_fourcc('i', 'c', 'l', '8'), id);
+	const S8Rsrc *icl4 = s8_rsrc_find(map, s8_fourcc('i', 'c', 'l', '4'), id);
+	const S8Rsrc *icon = s8_rsrc_find(map, s8_fourcc('I', 'C', 'O', 'N'), id);
+	const S8Rsrc *ics = s8_rsrc_find(map, s8_fourcc('i', 'c', 's', '#'), id);
+	const S8Rsrc *ics8 = s8_rsrc_find(map, s8_fourcc('i', 'c', 's', '8'), id);
+	const S8Rsrc *ics4 = s8_rsrc_find(map, s8_fourcc('i', 'c', 's', '4'), id);
+	int large_color = 0;
+
+	if (icn && icn->size < 256)
+		icn = 0;
+	if (icl8 && icl8->size < 1024)
+		icl8 = 0;
+	if (icl4 && icl4->size < 512)
+		icl4 = 0;
+	if (icon && icon->size < 128)
+		icon = 0;
+	if (!icn && !icl8 && !icl4 && !icon)
+		return -1;
+
+	memset(out, 0, sizeof(*out));
+
+	/* 32x32 large icon. */
+	if (icn) {
+		memcpy(out->large_mono, icn->data, 128);
+		memcpy(out->large_mask, icn->data + 128, 128);
+		fixup_icon_mask(out->large_mask, out->large_mono, 128);
+	} else if (icon) {
+		memcpy(out->large_mono, icon->data, 128);
+		memset(out->large_mask, 0xFF, 128);
+	} else {
+		memset(out->large_mask, 0xFF, 128);
+	}
+
+	if (icl8) {
+		memcpy(out->large_px, icl8->data, 1024);
+		large_color = 1;
+		if (!icn && !icon)
+			mono_from_pixels(out->large_px, out->large_mono, 32, 32);
+	} else if (icl4) {
+		unpack_4bit_pixels(icl4->data, out->large_px, 1024);
+		large_color = 1;
+		if (!icn && !icon)
+			mono_from_pixels(out->large_px, out->large_mono, 32, 32);
+	} else {
+		pixels_from_mono(out->large_mono, out->large_px, 32, 32);
+	}
+
+	/* 16x16 small icon (native ics#/ics4/ics8, or downsampled from 32x32). */
+	if (ics && ics->size < 64)
+		ics = 0;
+	if (ics8 && ics8->size < 256)
+		ics8 = 0;
+	if (ics4 && ics4->size < 128)
+		ics4 = 0;
+
+	if (ics || ics8 || ics4) {
+		if (ics) {
+			memcpy(out->small_mono, ics->data, 32);
+			memcpy(out->small_mask, ics->data + 32, 32);
+			fixup_icon_mask(out->small_mask, out->small_mono, 32);
+		} else {
+			memset(out->small_mask, 0xFF, 32);
+		}
+		if (ics8) {
+			memcpy(out->small_px, ics8->data, 256);
+			if (!ics)
+				mono_from_pixels(out->small_px, out->small_mono,
+						 16, 16);
+		} else if (ics4) {
+			unpack_4bit_pixels(ics4->data, out->small_px, 256);
+			if (!ics)
+				mono_from_pixels(out->small_px, out->small_mono,
+						 16, 16);
+		} else {
+			pixels_from_mono(out->small_mono, out->small_px, 16, 16);
+		}
+	} else {
+		int x, y, dx, dy;
+
+		for (y = 0; y < 16; y++) {
+			for (x = 0; x < 16; x++) {
+				int opq = 0, blk = 0, rr = 0, gg = 0, bb = 0;
+				uint8_t bit = (uint8_t)(0x80u >> (x & 7));
+
+				for (dy = 0; dy < 2; dy++) {
+					for (dx = 0; dx < 2; dx++) {
+						int sx = x * 2 + dx;
+						int sy = y * 2 + dy;
+						uint8_t sb = (uint8_t)(0x80u >> (sx & 7));
+
+						if (out->large_mask[sy * 4 + (sx >> 3)] & sb) {
+							uint8_t pi = out->large_px[sy * 32 + sx];
+
+							opq++;
+							rr += s8_palette[pi][0];
+							gg += s8_palette[pi][1];
+							bb += s8_palette[pi][2];
+						}
+						if (out->large_mono[sy * 4 + (sx >> 3)] & sb)
+							blk++;
+					}
+				}
+				if (opq >= 2)
+					out->small_mask[y * 2 + (x >> 3)] |= bit;
+				if (blk >= 2 || (blk == 1 && opq <= 2))
+					out->small_mono[y * 2 + (x >> 3)] |= bit;
+				if (large_color && opq > 0)
+					out->small_px[y * 16 + x] = (uint8_t)s8_rgb(
+						rr / opq, gg / opq, bb / opq);
+				else
+					out->small_px[y * 16 + x] =
+						(out->small_mono[y * 2 + (x >> 3)] & bit)
+						? S8_BLACK : S8_WHITE;
+			}
+		}
+	}
+
+	s8_mac_icon_rebind(out);
+	return 0;
+}
+
+int s8_mac_extract_icon(const S8RsrcMap *map, uint32_t file_type,
+			S8MacIcon *out)
+{
+	int16_t id = 0;
+
+	if (!map || !out)
+		return -1;
+	/* Custom icon (-16455 = kCustomIconResource) takes precedence. */
+	if (has_icon_family(map, -16455))
+		return decode_icon_family(map, -16455, out);
+	if (file_type && !find_bndl_icon_id(map, file_type, &id) &&
+	    has_icon_family(map, id))
+		return decode_icon_family(map, id, out);
+	if (file_type == s8_fourcc('A', 'P', 'P', 'L')) {
+		const S8Rsrc *first;
+
+		if (has_icon_family(map, 128))
+			return decode_icon_family(map, 128, out);
+		first = s8_rsrc_ind(map, s8_fourcc('I', 'C', 'N', '#'), 1);
+		if (first && has_icon_family(map, first->id))
+			return decode_icon_family(map, first->id, out);
+	}
+	return -1;
+}
+
+static int find_creator_icon_in_dir(const char *dir_path, uint32_t creator,
+				    uint32_t file_type, S8MacIcon *out)
+{
+	DIR *d = opendir(dir_path);
+	struct dirent *de;
+	char full[1100];
+
+	if (!d)
+		return -1;
+	while ((de = readdir(d))) {
+		struct stat st;
+		uint8_t hdr[128];
+		S8MacInfo mi;
+		int fd;
+		ssize_t n;
+
+		if (de->d_name[0] == '.')
+			continue;
+		snprintf(full, sizeof(full), "%s/%s", dir_path, de->d_name);
+		if (stat(full, &st) || !S_ISREG(st.st_mode) || st.st_size < 128)
+			continue;
+		fd = open(full, O_RDONLY | O_CLOEXEC);
+		if (fd < 0)
+			continue;
+		n = read(fd, hdr, sizeof(hdr));
+		close(fd);
+		memset(&mi, 0, sizeof(mi));
+		if (n == 128 &&
+		    parse_macbinary_hdr(hdr, (size_t)st.st_size, 0, 0, 0, 0,
+					&mi) &&
+		    mi.type == s8_fourcc('A', 'P', 'P', 'L') &&
+		    mi.creator == creator && mi.rsrc_len >= 256) {
+			uint8_t *rsrc = 0;
+			size_t rlen = 0;
+
+			if (!s8_mac_load_forks(full, 0, 0, &rsrc, &rlen, 0) &&
+			    rsrc) {
+				S8RsrcMap map;
+				int ok = -1;
+
+				if (!s8_rsrc_parse(rsrc, rlen, &map)) {
+					ok = s8_mac_extract_icon(&map,
+								 file_type,
+								 out);
+					s8_rsrc_free(&map);
+				}
+				free(rsrc);
+				if (!ok) {
+					closedir(d);
+					return 0;
+				}
+			}
+		}
+	}
+	closedir(d);
+	return -1;
+}
+
+int s8_mac_load_icon(const char *path, S8MacIcon *out)
+{
+	uint8_t hdr[256];
+	struct stat st;
+	S8MacInfo info;
+	char side[1100];
+	uint8_t *rsrc = 0;
+	size_t rlen = 0;
+	ssize_t n;
+	int fd, maybe = 0;
+	uint32_t ftype = 0, creator = 0;
+
+	if (!path || !out || stat(path, &st) || !S_ISREG(st.st_mode))
+		return -1;
+	fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return -1;
+	n = read(fd, hdr, sizeof(hdr));
+	close(fd);
+
+	memset(&info, 0, sizeof(info));
+	if (n >= 128 &&
+	    parse_macbinary_hdr(hdr, (size_t)st.st_size, 0, 0, 0, 0, &info)) {
+		ftype = info.type;
+		creator = info.creator;
+		maybe = 1;
+	}
+	if (!maybe && n >= 16 && st.st_size >= 256 + 30) {
+		uint32_t doff = s8_be32(hdr);
+		uint32_t moff = s8_be32(hdr + 4);
+		uint32_t dlen = s8_be32(hdr + 8);
+		uint32_t mlen = s8_be32(hdr + 12);
+
+		if (doff >= 16 && mlen >= 30 && moff >= doff + dlen &&
+		    (size_t)moff + mlen <= (size_t)st.st_size)
+			maybe = 1;
+	}
+	if (!maybe) {
+		snprintf(side, sizeof(side), "%s/rsrc", path);
+		if (!access(side, R_OK))
+			maybe = 1;
+	}
+	if (!maybe) {
+		sidecar_path(path, "._", side, sizeof(side));
+		if (!access(side, R_OK))
+			maybe = 1;
+	}
+	if (!maybe) {
+		sidecar_path(path, ".rsrc/", side, sizeof(side));
+		if (!access(side, R_OK))
+			maybe = 1;
+	}
+	if (!maybe)
+		return -1;
+
+	/* Try extracting from the file's own resource fork first. */
+	if (!s8_mac_load_forks(path, 0, 0, &rsrc, &rlen, &info) && rsrc) {
+		S8RsrcMap map;
+		int ok = -1;
+
+		if (info.type)
+			ftype = info.type;
+		if (info.creator)
+			creator = info.creator;
+		if (!s8_rsrc_parse(rsrc, rlen, &map)) {
+			ok = s8_mac_extract_icon(&map,
+						 ftype ? ftype
+						       : s8_fourcc('A', 'P', 'P', 'L'),
+						 out);
+			s8_rsrc_free(&map);
+		}
+		free(rsrc);
+		if (!ok)
+			return 0;
+	}
+
+	/* For Classic data/document files without their own icon, look up
+	 * (creator, type) in sibling APPL bundles in the same directory. */
+	if (creator && ftype && ftype != s8_fourcc('A', 'P', 'P', 'L')) {
+		const char *slash = strrchr(path, '/');
+		char dir[1024];
+
+		if (slash) {
+			size_t len = slash == path ? 1 : (size_t)(slash - path);
+
+			if (len >= sizeof(dir))
+				len = sizeof(dir) - 1;
+			memcpy(dir, path, len);
+			dir[len] = 0;
+		} else {
+			strcpy(dir, ".");
+		}
+		if (!find_creator_icon_in_dir(dir, creator, ftype, out))
+			return 0;
+	}
+	return -1;
 }

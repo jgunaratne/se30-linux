@@ -20,6 +20,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "s8/gfx.h"
+
 /* How the file on disk holds its Macintosh forks. */
 enum {
 	S8_MAC_NONE,
@@ -113,5 +115,33 @@ const S8Rsrc *s8_rsrc_find_named(const S8RsrcMap *map, uint32_t type,
 				 const char *name);
 int s8_rsrc_count(const S8RsrcMap *map, uint32_t type);
 const S8Rsrc *s8_rsrc_ind(const S8RsrcMap *map, uint32_t type, int index_1based);
+
+/* Extracted Classic Macintosh Finder icon pair (32x32 large + 16x16 small),
+ * decoded from BNDL/FREF + icl8/icl4/ICN#/ICON and ics8/ics4/ics# resources. */
+typedef struct {
+	S8Icon large;
+	S8Icon small;
+	uint8_t large_px[32 * 32];
+	uint8_t large_mask[32 * 4];
+	uint8_t large_mono[32 * 4];
+	uint8_t small_px[16 * 16];
+	uint8_t small_mask[16 * 2];
+	uint8_t small_mono[16 * 2];
+} S8MacIcon;
+
+/* Rebinds large/small S8Icon pointers to the struct's internal buffers
+ * (call after copying an S8MacIcon by value). */
+void s8_mac_icon_rebind(S8MacIcon *ic);
+
+/* Extracts an icon pair for file_type (e.g. 'APPL' or a document type) from a
+ * parsed resource map using BNDL/FREF (or standard fallback ICN#/ICON IDs).
+ * Returns 0 on success, -1 if no icon was found. */
+int s8_mac_extract_icon(const S8RsrcMap *map, uint32_t file_type,
+			S8MacIcon *out);
+
+/* Loads a Classic Macintosh icon pair for path (application or associated
+ * Classic document/data file whose creator application is nearby).
+ * Returns 0 on success, -1 if path has no Classic icon. */
+int s8_mac_load_icon(const char *path, S8MacIcon *out);
 
 #endif

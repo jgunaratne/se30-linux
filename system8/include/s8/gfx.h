@@ -56,6 +56,7 @@ typedef struct {
 	uint16_t w, h;
 	const uint8_t *pixels;	/* w * h palette indices */
 	const uint8_t *mask;	/* h rows of (w + 7) / 8 bytes; 1 is opaque */
+	const uint8_t *mono;	/* h rows of (w + 7) / 8 bytes; 1 is black */
 } S8Icon;
 
 typedef struct {
@@ -187,6 +188,8 @@ void s8_icon_remap(S8Surface *s, int x, int y, const S8Icon *icon,
 		   const uint8_t table[256]);
 /* Only the icon's shape, in one color. */
 void s8_icon_shape(S8Surface *s, int x, int y, const S8Icon *icon, int color);
+/* Crisp 1-bit black-and-white bitmap (invert: swap black and white). */
+void s8_icon_mono(S8Surface *s, int x, int y, const S8Icon *icon, int invert);
 const S8Icon *s8_icon_named(const char *name);	/* 0 if there is none */
 
 /* ---- text (text.c) ---- */

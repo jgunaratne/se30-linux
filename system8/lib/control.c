@@ -555,7 +555,10 @@ static void draw(S8Control *c, S8Surface *s)
 		s8_draw_progress(s, t, c->r, c->value, c->max);
 		break;
 	case S8_CTL_ICON:
-		s8_icon(s, c->r.x, c->r.y, c->icon);
+		if (t->mono)
+			s8_icon_mono(s, c->r.x, c->r.y, c->icon, 0);
+		else
+			s8_icon(s, c->r.x, c->r.y, c->icon);
 		break;
 	}
 }

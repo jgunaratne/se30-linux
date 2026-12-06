@@ -67,6 +67,17 @@ WRITE_GROUP_GAP = 10
 WRITE_BUTTONS = ("single", "half", "double", "left", "center", "right",
                  "both")
 
+# How Sheets sets out its window (system8/apps/sheets/sheets.h): formula bar
+# across the top, column headers, row headers, and the cell grid.
+SHEETS_FORMULA_H = 24
+SHEETS_NAME_W = 54
+SHEETS_BTN_W = 18
+SHEETS_COL_HDR_H = 17
+SHEETS_ROW_HDR_W = 34
+SHEETS_ROW_H = 16
+SHEETS_COL_W = 66
+SHEETS_GRID_TOP = SHEETS_FORMULA_H + SHEETS_COL_HDR_H
+
 
 def fields(line: str) -> dict[str, str]:
   """Splits a line of "windows", "menus" or "apps" into a dictionary.
@@ -714,12 +725,128 @@ class WriteWindow:
     return found
 
 
+class Sylk:
+  """Independent parser for Sheets's native SYLK files (ID;P...)."""
+
+  def __init__(self, data: bytes) -> None:
+    text = data.decode("utf-8", "replace")
+    self.cells: dict[tuple[int, int], dict[str, str]] = {}
+    self.formats: dict[tuple[int, int], dict[str, str]] = {}
+    self.col_w: dict[int, int] = {}
+    cur_r, cur_c = 0, 0
+    lines = text.splitlines()
+    if not lines or not lines[0].startswith("ID;"):
+      raise ValueError("not a SYLK file")
+    for line in lines[1:]:
+      if not line:
+        continue
+      fields_list = self._split_fields(line)
+      rec = fields_list[0]
+      if rec == "E":
+        break
+      if rec == "F":
+        fmt = None
+        style = ""
+        for fld in fields_list[1:]:
+          if fld.startswith("Y"):
+            cur_r = int(fld[1:]) - 1
+          elif fld.startswith("X"):
+            cur_c = int(fld[1:]) - 1
+          elif fld.startswith("W"):
+            c1, c2, w = (int(v) for v in fld[1:].split())
+            for col in range(c1 - 1, c2):
+              self.col_w[col] = w * 6
+          elif fld.startswith("F"):
+            fmt = fld[1:]
+          elif fld.startswith("S"):
+            style = fld[1:]
+        if fmt is not None or style:
+          entry = self.formats.setdefault((cur_r, cur_c), {})
+          if fmt is not None:
+            entry["fmt"] = fmt
+          if style:
+            entry["style"] = style
+      elif rec == "C":
+        kval = None
+        expr = None
+        for fld in fields_list[1:]:
+          if fld.startswith("Y"):
+            cur_r = int(fld[1:]) - 1
+          elif fld.startswith("X"):
+            cur_c = int(fld[1:]) - 1
+          elif fld.startswith("K"):
+            kval = fld[1:]
+          elif fld.startswith("E"):
+            expr = fld[1:]
+        if kval is not None or expr is not None:
+          val = kval or ""
+          if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
+            val = val[1:-1].replace('""', '"')
+          self.cells[(cur_r, cur_c)] = {
+              "value": val,
+              "formula": expr or "",
+          }
+
+  @staticmethod
+  def _split_fields(line: str) -> list[str]:
+    out, cur, i = [], [], 0
+    while i < len(line):
+      if line[i] == ";":
+        if i + 1 < len(line) and line[i + 1] == ";":
+          cur.append(";")
+          i += 2
+          continue
+        out.append("".join(cur))
+        cur = []
+        i += 1
+        continue
+      cur.append(line[i])
+      i += 1
+    out.append("".join(cur))
+    return out
+
+
+class SheetsWindow:
+  """Where things are in Sheets's window, for a test that works it."""
+
+  def __init__(self, s8: "System8", title: str) -> None:
+    self.s8 = s8
+    window = s8.window(title)
+    self.x, self.y = pair(window["at"])
+    self.w, self.h = pair(window["size"], "x")
+    self.widths = [SHEETS_COL_W] * 64
+
+  def cell(self, row: int, col: int) -> tuple[int, int]:
+    """Screen coordinates of the middle of cell (row, col), unscrolled."""
+    cx = self.x + SHEETS_ROW_HDR_W + sum(self.widths[:col]) + self.widths[col] // 2
+    cy = self.y + SHEETS_GRID_TOP + row * SHEETS_ROW_H + SHEETS_ROW_H // 2
+    return cx, cy
+
+  def col_divider(self, col: int) -> tuple[int, int]:
+    """Screen coordinates of the right-hand resize divider of col's header."""
+    cx = self.x + SHEETS_ROW_HDR_W + sum(self.widths[:col + 1])
+    cy = self.y + SHEETS_FORMULA_H + SHEETS_COL_HDR_H // 2
+    return cx, cy
+
+  def confirm_btn(self) -> tuple[int, int]:
+    return (self.x + 4 + SHEETS_NAME_W + 4 + SHEETS_BTN_W + 2 +
+            SHEETS_BTN_W // 2, self.y + 12)
+
+  def cancel_btn(self) -> tuple[int, int]:
+    return (self.x + 4 + SHEETS_NAME_W + 4 + SHEETS_BTN_W // 2, self.y + 12)
+
+  def formula_bar(self) -> tuple[int, int]:
+    return (self.x + 4 + SHEETS_NAME_W + 4 + 2 * SHEETS_BTN_W + 24,
+            self.y + 12)
+
+
 class HostSystem8(System8):
   """System 8 built for this machine, on a frame buffer that is memory."""
 
   def __init__(self, screen: str, bin_dir: pathlib.Path,
                volume: pathlib.Path, log_name: str,
-               second_disk: Optional[pathlib.Path] = None) -> None:
+               second_disk: Optional[pathlib.Path] = None,
+               audio: Optional[str] = None) -> None:
     """Starts the window server, which starts the Finder.
 
     Args:
@@ -730,6 +857,7 @@ class HostSystem8(System8):
       second_disk: A folder to have on the desktop as a second disk, called
         "Spare". It is one for the Finder's purposes if it is on another
         filesystem than this machine's temporary files.
+      audio: Optional -audio SPEC for WindowServer (e.g. "wav:/path.wav").
     """
     self._tmp = tempfile.TemporaryDirectory(prefix="system8-")
     tmp = pathlib.Path(self._tmp.name)
@@ -754,9 +882,12 @@ class HostSystem8(System8):
     LOGS.mkdir(parents=True, exist_ok=True)
     self.log_path = LOGS / log_name
     self._log = open(self.log_path, "wb")
+    cmd = [str(self.root / "System Folder/System"), "-fb", f"mem:{screen}",
+           "-root", str(self.root)]
+    if audio:
+      cmd += ["-audio", audio]
     self.server = subprocess.Popen(
-        [str(self.root / "System Folder/System"), "-fb", f"mem:{screen}",
-         "-root", str(self.root)],
+        cmd,
         env=self._env, stdin=subprocess.DEVNULL, stdout=self._log,
         stderr=subprocess.STDOUT, start_new_session=True)
     super().__init__(self._run_ctl)

@@ -34,6 +34,7 @@ static S8Welcome welcome;
 static S8Theme theme;
 static S8ClassicCfg classic_cfg;
 static int classic_running;
+static S8SoundCfg sound_cfg;
 static S8Window *windows;
 static uint32_t next_id = 1;
 static int quit;
@@ -221,6 +222,7 @@ int s8_init(const char *name, const char *icon, int flags)
 	theme = welcome.theme;
 	classic_cfg = welcome.classic;
 	classic_running = welcome.classic_running;
+	sound_cfg = welcome.sound;
 	free(msg);
 	return 0;
 }
@@ -238,6 +240,11 @@ const S8ClassicCfg *s8_classic(void)
 int s8_classic_running(void)
 {
 	return classic_running;
+}
+
+const S8SoundCfg *s8_sound(void)
+{
+	return &sound_cfg;
 }
 
 int s8_screen_w(void)
@@ -723,6 +730,14 @@ static int translate(const Msg *msg, S8Event *ev)
 		ev->type = S8_EV_CLASSIC;
 		return 1;
 	}
+	case S8_S_SOUND: {
+		S8SoundState m;
+
+		memcpy(&m, msg->m.bytes, sizeof(m));
+		sound_cfg = m.cfg;
+		ev->type = S8_EV_SOUND;
+		return 1;
+	}
 	case S8_S_DRAG: {
 		S8DragEvent m;
 
@@ -1103,6 +1118,38 @@ void s8_classic_set(const S8ClassicCfg *cfg, int action)
 
 	m.cfg = cfg ? *cfg : classic_cfg;
 	m.action = action;
+	post(&m, -1);
+}
+
+void s8_sound_set(const S8SoundCfg *cfg, int action)
+{
+	S8SoundSet m = { { S8_C_SOUND_SET, sizeof(m) } };
+
+	m.cfg = cfg ? *cfg : sound_cfg;
+	m.action = action;
+	post(&m, -1);
+}
+
+int s8_sound_list(S8SoundList *list)
+{
+	Msg *msg;
+
+	memset(list, 0, sizeof(*list));
+	post_simple(S8_C_SOUND_LIST);
+	msg = wait_for(S8_S_SOUND_LIST);
+	if (!msg)
+		return 0;
+	memcpy(list, msg->m.bytes,
+	       msg->size < (int)sizeof(*list) ? msg->size : (int)sizeof(*list));
+	free(msg);
+	return list->count;
+}
+
+void s8_sound_play(const char *name)
+{
+	S8SoundPlay m = { { S8_C_SOUND_PLAY, sizeof(m) } };
+
+	snprintf(m.name, sizeof(m.name), "%s", name ? name : "");
 	post(&m, -1);
 }
 

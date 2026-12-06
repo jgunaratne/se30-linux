@@ -47,9 +47,18 @@ ${CC:-cc} "${S8FLAGS[@]}" $SAN -o "$PROJ/build/test/write_test" \
   "$PROJ/test/write_test.c" "$S8/apps/write/text.c" "$S8/apps/write/rtf.c"
 "$PROJ/build/test/write_test"
 
+${CC:-cc} "${S8FLAGS[@]}" $SAN -o "$PROJ/build/test/sheets_test" \
+  "$PROJ/test/sheets_test.c" "$S8/apps/sheets/sheet.c" \
+  "$S8/apps/sheets/eval.c" "$S8/apps/sheets/file.c" -lm
+"$PROJ/build/test/sheets_test"
+
 ${CC:-cc} -std=gnu11 -Wall -Wextra -Werror -O1 -g $SAN -I"$PROJ/boot" \
   -o "$PROJ/build/test/splash_test" "$PROJ/test/splash_test.c"
 "$PROJ/build/test/splash_test"
+
+${CC:-cc} "${S8FLAGS[@]}" $SAN -o "$PROJ/build/test/sound_unit_test" \
+  "$PROJ/test/sound_unit_test.c" "$S8/lib/wav.c" -lm
+"$PROJ/build/test/sound_unit_test" "$S8/sounds"
 
 # Classic 68k CPU, guest Memory Manager, Resource Fork & Line-A trap unit test.
 S8O="$PROJ/build/system8/host-san"

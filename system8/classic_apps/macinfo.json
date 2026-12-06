@@ -46,5 +46,39 @@
         "Free Heap:"
       ]
     }
+  ],
+  "icon": [
+    "................................",
+    ".....####################.......",
+    "....#llllllllllllllllllll#......",
+    "....#lwwwwwwwwwwwwwwwwwwm#......",
+    "....#lw################wm#......",
+    "....#lw#cccccccccccccc#wm#......",
+    "....#lw#ccccccccccbbcc#wm#......",
+    "....#lw#ccccccbbccbbcc#wm#......",
+    "....#lw#ccccccbbcccccc#wm#......",
+    "....#lw#cccccbbbcccccc#wm#......",
+    "....#lw#ccccccbbcccccc#wm#......",
+    "....#lw#ccccccbbcccccc#wm#......",
+    "....#lw#ccccccbbcccccc#wm#......",
+    "....#lw#cccccbbbbccccc#wm#......",
+    "....#lw#cccccccccccccc#wm#......",
+    "....#lw################wm#......",
+    "....#lwwwwwwwwwwwwwwwwwwm#......",
+    "....#llllllllllllllllllll#......",
+    "....#llllllllll#######llm#......",
+    "....#lrrlllllllmmmmmmmllm#......",
+    "....#lggllllllllllllllllm#......",
+    "....#lbbllllllllllllllllm#......",
+    "....#llllllllllllllllllll#......",
+    "....#mmmmmmmmmmmmmmmmmmmm#......",
+    "....######################......",
+    ".....#dddddddddddddddddd#.......",
+    ".....#mmmmmmmmmmmmmmmmmm#.......",
+    ".....####################.......",
+    "......mmmmmmmmmmmmmmmmmmm.......",
+    "................................",
+    "................................",
+    "................................"
   ]
 }

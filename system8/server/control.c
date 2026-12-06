@@ -35,6 +35,7 @@
  *                       does, and says how long it all took: how fast
  *                       is this machine at opening a window?
  *   look L A P          appearance, accent color and desktop pattern
+ *   sound [ARGS...]     inspect or change alert sound and volume (0..7)
  *   quit [STATUS]       stop the window server
  */
 #define _GNU_SOURCE
@@ -311,6 +312,49 @@ static int run(int slot, char *line)
 				cfg.sys_ver = (uint16_t)ver;
 				classic_set(&cfg, S8_CLASSIC_APPLY);
 			}
+		}
+	} else if (!strcmp(cmd, "sound")) {
+		if (!*rest) {
+			sound_status(out, sizeof(out));
+		} else if (!strcmp(rest, "list")) {
+			sound_list_text(out, sizeof(out));
+		} else if (!strcmp(rest, "beep")) {
+			wm_beep();
+		} else if (!strncmp(rest, "play ", 5)) {
+			if (!sound_play(rest + 5))
+				menu_flash_bar();
+		} else if (!strncmp(rest, "vol ", 4)) {
+			S8SoundCfg cfg = sound_cfg;
+			int vol = atoi(rest + 4);
+
+			if (vol < S8_SOUND_VOL_MIN || vol > S8_SOUND_VOL_MAX) {
+				error = "sound vol 0..7";
+			} else {
+				cfg.volume = (uint8_t)vol;
+				cfg.muted = (vol == 0) ? 1 : 0;
+				sound_set(&cfg, S8_SOUND_APPLY);
+			}
+		} else if (!strncmp(rest, "mute ", 5)) {
+			S8SoundCfg cfg = sound_cfg;
+
+			if (!strcmp(rest + 5, "on") || !strcmp(rest + 5, "1"))
+				cfg.muted = 1;
+			else if (!strcmp(rest + 5, "off") || !strcmp(rest + 5, "0")) {
+				cfg.muted = 0;
+				if (cfg.volume == 0)
+					cfg.volume = 1;
+			} else {
+				error = "sound mute on|off";
+			}
+			if (!error)
+				sound_set(&cfg, S8_SOUND_APPLY);
+		} else if (!strncmp(rest, "alert ", 6) && rest[6]) {
+			S8SoundCfg cfg = sound_cfg;
+
+			snprintf(cfg.alert, sizeof(cfg.alert), "%s", rest + 6);
+			sound_set(&cfg, S8_SOUND_APPLY);
+		} else {
+			error = "sound [list|beep|play NAME|vol 0..7|mute on|off|alert NAME]";
 		}
 	} else if (!strcmp(cmd, "quit")) {
 		reply(slot, "", 0);

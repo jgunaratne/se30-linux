@@ -351,21 +351,10 @@ static void draw_bar(void)
 			break;
 		case BAR_APPS:
 			icon = front_icon();
-			if (hot && t->mono) {
-				/*
-				 * In black and white the icon turns inside
-				 * out along with its title.
-				 */
-				S8Rect box = s8_rect(e->x + 7, 2, icon->w,
-						     icon->h);
-
-				s8_fill(&screen, box, t->menu);
-				s8_icon(&screen, box.x, box.y, icon);
-				s8_swap_colors(&screen, box, t->menu,
-					       t->menu_sel);
-			} else {
+			if (t->mono)
+				s8_icon_mono(&screen, e->x + 7, 2, icon, hot);
+			else
 				s8_icon(&screen, e->x + 7, 2, icon);
-			}
 			if (e->w > 16 + 14)
 				s8_text(&screen, e->x + 7 + 16 + 5, baseline,
 					font, front_name(), ink, 0);

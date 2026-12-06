@@ -203,7 +203,9 @@ static void draw_item(View *v, S8Surface *s, int n)
 	int style = item->alias ? S8_ITALIC : 0;
 	int ink = t->window_text;
 
-	if (lit)
+	if (t->mono)
+		s8_icon_mono(s, icon.x, icon.y, picture, lit);
+	else if (lit)
 		s8_icon_remap(s, icon.x, icon.y, picture, dark_table);
 	else
 		s8_icon(s, icon.x, icon.y, picture);
