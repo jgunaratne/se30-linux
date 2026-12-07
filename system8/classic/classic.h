@@ -186,6 +186,9 @@ typedef struct {
 	uint8_t fg_idx, bg_idx;
 	uint8_t *copybits_shadow;	/* last 1-bpp full-window frame for dirty diff */
 	int shadow_dx, shadow_dy, shadow_w, shadow_h, shadow_rb, shadow_valid;
+	uint32_t shadow_mirror;		/* front dialog guest_addr last mirrored */
+	int shadow_mdx, shadow_mdy;
+	int mirror_clean;		/* 0 after direct draw to this dialog */
 	uint8_t shadow_fg, shadow_bg;
 	char title[S8_TITLE_MAX];
 } MacWin;
@@ -256,6 +259,9 @@ typedef struct {
 typedef struct {
 	int used;
 	uint32_t task_addr;	/* guest VBLTask* */
+	uint32_t sound_fn;	/* fn pointer for cached native unwrap offset */
+	uint16_t sound_off;	/* first even SoundBase offset written */
+	uint8_t sound_state;	/* 0=unknown, 1=probe next tick, 2=latched */
 } MacVBL;
 
 typedef struct {
@@ -540,6 +546,7 @@ void vm_cache_flush(const MacVM *vm, uint32_t addr, uint32_t len);
 void cpu68k_step(MacVM *vm);
 int cpu68k_run(MacVM *vm, int max_steps);
 int vm_run_until(MacVM *vm, uint32_t stop_pc, int max_steps);
+void cpu68k_native_set_timer(int on);
 
 /* ---- rsrc.c ---- */
 int vm_resolve_path(const MacVM *vm, const char *mac_name, char *out,

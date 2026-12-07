@@ -65,8 +65,10 @@ static S8Surface *cur_surface(MacVM *vm, MacWin **mw_out)
 {
 	MacWin *mw = cur_win(vm);
 
-	if (mw)
+	if (mw) {
 		mw->shadow_valid = 0;
+		mw->mirror_clean = 0;
+	}
 	if (mw_out)
 		*mw_out = mw;
 	return (mw && mw->s8) ? &mw->s8->surface : 0;
@@ -1540,6 +1542,7 @@ static void draw_one_ctrl(MacVM *vm, MacCtrl *c)
 	if (!mw || !mw->s8)
 		return;
 	mw->shadow_valid = 0;
+	mw->mirror_clean = 0;
 	sanitize_mac_text(c->title, label, sizeof(label), 1);
 	r = s8_rect(c->left, c->top, c->right - c->left, c->bottom - c->top);
 	state = (c->hilite == 255 ? S8_DISABLED : 0) |
@@ -1572,16 +1575,34 @@ static void write_guest_event(MacVM *vm, uint32_t addr, const MacEvent *e);
 static void expand_params(const MacVM *vm, const char *in, char *out,
 			  size_t room);
 
+static int has_active_vbl(const MacVM *vm)
+{
+	int i;
+
+	for (i = 0; i < MAC_MAX_VBLS; i++) {
+		uint32_t ta = vm->vbls[i].task_addr;
+
+		if (vm->vbls[i].used && ta && vm_rd16(vm, ta + 10) != 0)
+			return 1;
+	}
+	return 0;
+}
+
 void vm_pump_events(MacVM *vm, int timeout_ms)
 {
 	S8Event ev;
 	MacEvent me;
 	uint32_t now;
 	int n = 0;
+	int paused_timer = 0;
 
 	if (vm->headless)
 		return;
 	s8_update();
+	if (vm->native_m68k && timeout_ms >= 25 && !has_active_vbl(vm)) {
+		cpu68k_native_set_timer(0);
+		paused_timer = 1;
+	}
 	now = timeout_ms > 0 ? vm_ticks_refresh(vm) : vm_ticks_fast(vm);
 	while (n < 32 && !vm->cpu.halted && s8_next_event(&ev, timeout_ms)) {
 		if (timeout_ms > 0)
@@ -1678,6 +1699,7 @@ void vm_pump_events(MacVM *vm, int timeout_ms)
 				s8_fill(&mw->s8->surface,
 					s8_rect(0, 0, mw->s8->w, mw->s8->h), S8_WHITE);
 				mw->shadow_valid = 0;
+				mw->mirror_clean = 0;
 				mw->needs_update = 1;
 			}
 			break;
@@ -1703,6 +1725,7 @@ void vm_pump_events(MacVM *vm, int timeout_ms)
 			for (i = 0; i < MAC_MAX_WINDOWS; i++)
 				if (vm->wins[i].used && vm->wins[i].visible) {
 					vm->wins[i].shadow_valid = 0;
+					vm->wins[i].mirror_clean = 0;
 					vm->wins[i].needs_update = 1;
 				}
 			break;
@@ -1729,6 +1752,8 @@ void vm_pump_events(MacVM *vm, int timeout_ms)
 			break;
 		}
 	}
+	if (paused_timer)
+		cpu68k_native_set_timer(1);
 	if (timeout_ms > 0)
 		now = vm_ticks_refresh(vm);
 	if (vm->pending_keyup_tick && now >= vm->pending_keyup_tick) {
@@ -1761,26 +1786,23 @@ static void vm_emit_pcm(MacVM *vm, const uint8_t *pcm, int count)
 		s8_sound_pcm(pcm, count);
 }
 
-static void vm_run_vbls_at(MacVM *vm, uint32_t now)
+static void vm_run_one_vbl(MacVM *vm)
 {
 	uint8_t sound_snap[MAC_SOUNDBUF_BYTES];
-	int snap_sound = 0;
+	int ran_native = 0;
 	int i;
 
-	if (vm->in_vbl || vm->cpu.halted)
-		return;
-	if (now == vm->last_vbl_tick)
-		return;
-	vm->last_vbl_tick = now;
+	vm_wr32(vm, LM_TICKS, vm->last_vbl_tick);
 	vm->sound_wr_seen = 0;
 	vm->sound_wr_first = 0xFFFF;
 	vm->in_vbl = 1;
 	for (i = 0; i < MAC_MAX_VBLS && !vm->cpu.halted; i++) {
-		uint32_t ta = vm->vbls[i].task_addr;
+		MacVBL *v = &vm->vbls[i];
+		uint32_t ta = v->task_addr;
 		uint16_t cnt;
 		uint32_t fn;
 
-		if (!vm->vbls[i].used || !ta)
+		if (!v->used || !ta)
 			continue;
 		cnt = vm_rd16(vm, ta + 10);
 		if (cnt == 0)
@@ -1792,35 +1814,70 @@ static void vm_run_vbls_at(MacVM *vm, uint32_t now)
 		fn = vm_norm_addr(vm, vm_rd32(vm, ta + 6));
 		if (fn && fn < vm->ram_size) {
 			Cpu68k saved = vm->cpu;
+			int do_probe = 0;
 
-			if (vm->native_m68k && !snap_sound) {
-				memcpy(sound_snap, vm->ram + MAC_SOUNDBUF,
-				       MAC_SOUNDBUF_BYTES);
-				snap_sound = 1;
+			if (v->sound_fn != fn) {
+				v->sound_fn = fn;
+				v->sound_off = 0;
+				v->sound_state = 0;
+			}
+			if (vm->native_m68k) {
+				if (v->sound_state == 1) {
+					do_probe = 1;
+				} else {
+					memcpy(sound_snap,
+					       vm->ram + MAC_SOUNDBUF,
+					       MAC_SOUNDBUF_BYTES);
+					ran_native = 1;
+				}
 			}
 			vm->cpu.a[0] = ta;
 			vm_push32(vm, MAC_CALLBACK_RET);
 			vm->cpu.pc = fn;
-			vm_run_until(vm, MAC_CALLBACK_RET, 50000);
-			if (!vm->cpu.halted) {
-				vm->cpu = saved;
+			if (do_probe) {
+				/* Run one invocation under the interpreter to
+				 * latch the exact chronological start offset
+				 * written in SoundBase for wrapped unwrapping. */
+				int prev_seen = vm->sound_wr_seen;
+
+				vm->native_m68k = 0;
+				vm_run_until(vm, MAC_CALLBACK_RET, 50000);
+				vm->native_m68k = 1;
+				if (!prev_seen && vm->sound_wr_seen) {
+					v->sound_off = vm->sound_wr_first;
+					v->sound_state = 2;
+				} else {
+					v->sound_state = 0;
+				}
+			} else {
+				vm_run_until(vm, MAC_CALLBACK_RET, 50000);
+				if (vm->native_m68k && !vm->sound_wr_seen) {
+					int k;
+
+					for (k = 0; k < (int)MAC_SOUNDBUF_BYTES;
+					     k += 2) {
+						if (vm->ram[MAC_SOUNDBUF +
+							    (uint32_t)k] !=
+						    sound_snap[k]) {
+							vm->sound_wr_seen = 1;
+							if (v->sound_state == 2) {
+								vm->sound_wr_first =
+									v->sound_off;
+							} else {
+								v->sound_state = 1;
+								vm->sound_wr_first =
+									(uint16_t)(k & ~3);
+							}
+							break;
+						}
+					}
+				}
 			}
+			if (!vm->cpu.halted)
+				vm->cpu = saved;
 		}
 	}
 	vm->in_vbl = 0;
-
-	/* Native 68k VBL tasks write MAC_SOUNDBUF directly in hardware,
-	 * bypassing vm_wr8/16/32 hooks; detect changes against our snapshot. */
-	if (snap_sound && !vm->sound_wr_seen) {
-		for (i = 0; i < (int)MAC_SOUNDBUF_BYTES; i += 2) {
-			if (vm->ram[MAC_SOUNDBUF + (uint32_t)i] !=
-			    sound_snap[i]) {
-				vm->sound_wr_seen = 1;
-				vm->sound_wr_first = (uint16_t)(i & ~3);
-				break;
-			}
-		}
-	}
 
 	/* Classic 128K/Plus/SE RealSound & direct SoundBase VBL audio:
 	 * 370 unsigned 8-bit PCM samples per 60.15 Hz VBL tick (= 22257 Hz)
@@ -1849,12 +1906,34 @@ static void vm_run_vbls_at(MacVM *vm, uint32_t now)
 			vm->sound_tail_frames--;
 			vm_emit_pcm(vm, pcm, 370);
 		}
-	} else if (snap_sound && vm->sound_tail_frames > 0) {
+	} else if (ran_native && vm->sound_tail_frames > 0) {
 		uint8_t silent[370];
 
 		memset(silent, 0x80, sizeof(silent));
 		vm->sound_tail_frames--;
 		vm_emit_pcm(vm, silent, 370);
+	}
+}
+
+static void vm_run_vbls_at(MacVM *vm, uint32_t now)
+{
+	int32_t delta;
+	int step;
+
+	if (vm->in_vbl || vm->cpu.halted)
+		return;
+	delta = (int32_t)(now - vm->last_vbl_tick);
+	if (delta <= 0)
+		return;
+	/* Catch up across multi-tick wakes (e.g. 10 ms jiffy quantization on
+	 * CONFIG_HZ=100 or momentary SCSI/paint pauses) without runaway burst. */
+	if (delta > 4) {
+		vm->last_vbl_tick = now - 4u;
+		delta = 4;
+	}
+	for (step = 0; step < delta && !vm->cpu.halted; step++) {
+		vm->last_vbl_tick++;
+		vm_run_one_vbl(vm);
 	}
 }
 
@@ -1967,6 +2046,7 @@ static void draw_one_dlg_item(MacVM *vm, MacDialog *dlg, int idx)
 	if (!mw || !mw->s8)
 		return;
 	mw->shadow_valid = 0;
+	mw->mirror_clean = 0;
 	s = &mw->s8->surface;
 	r = s8_rect(it->left, it->top, it->right - it->left,
 		    it->bottom - it->top);
@@ -2261,7 +2341,8 @@ static void run_modal_dialog(MacVM *vm, uint32_t filter_proc, uint32_t hit_ptr)
 			vm->ev_head = (vm->ev_head + 1) % MAC_EVQ_SIZE;
 			has_ev = 1;
 		} else {
-			vm_pump_events(vm, 16);
+			vm_pump_events(vm, (filter_proc || has_active_vbl(vm))
+						   ? 5 : 16);
 			if (vm->ev_head != vm->ev_tail) {
 				ev = vm->evq[vm->ev_head];
 				vm->ev_head = (vm->ev_head + 1) % MAC_EVQ_SIZE;
@@ -2637,7 +2718,7 @@ static void exec_os_trap(MacVM *vm, uint16_t op)
 			if (rapid) {
 				if (++vm->osev_spins >= 8) {
 					vm->osev_spins = 0;
-					vm_pump_events(vm, 8);
+					vm_pump_events(vm, 5);
 					for (idx = vm->ev_head;
 					     idx != vm->ev_tail;
 					     idx = (idx + 1) % MAC_EVQ_SIZE) {
@@ -2693,6 +2774,7 @@ static void exec_os_trap(MacVM *vm, uint16_t op)
 		}
 		for (i = 0; i < MAC_MAX_VBLS; i++) {
 			if (!vm->vbls[i].used) {
+				memset(&vm->vbls[i], 0, sizeof(vm->vbls[i]));
 				vm->vbls[i].used = 1;
 				vm->vbls[i].task_addr = ta;
 				c->d[0] = 0;
@@ -2771,7 +2853,7 @@ static void exec_os_trap(MacVM *vm, uint16_t op)
 
 			while (!vm->cpu.halted && (int32_t)(end - vm_ticks()) > 0) {
 				vm_run_vbls(vm);
-				vm_pump_events(vm, 16);
+				vm_pump_events(vm, 5);
 			}
 		}
 		c->d[0] = vm_ticks();
@@ -4078,8 +4160,20 @@ void mac_trap(MacVM *vm, uint16_t op)
 				if (use_mask)
 					s8_clip(s, s8_rect_intersect(s->clip,
 								     mask_rect));
-				if (!use_mask && !has_front_mirror &&
-				    (mode & 7) == srcCopy) {
+				if (!use_mask && (mode & 7) == srcCopy) {
+					int mdx = has_front_mirror
+						? (mw->s8->x - fmw->s8->x) : 0;
+					int mdy = has_front_mirror
+						? (mw->s8->y - fmw->s8->y) : 0;
+					uint32_t maddr = has_front_mirror
+						? fmw->guest_addr : 0;
+
+					if (has_front_mirror &&
+					    (!fmw->mirror_clean ||
+					     mw->shadow_mirror != maddr ||
+					     mw->shadow_mdx != mdx ||
+					     mw->shadow_mdy != mdy))
+						mw->shadow_valid = 0;
 					diff_rc = copybits_dirty_diff(
 						mw, s, vm->ram + sbm.base,
 						sbm.rb, src_bounds, &sr8, &dr8);
@@ -4093,9 +4187,15 @@ void mac_trap(MacVM *vm, uint16_t op)
 						}
 						break;
 					}
+					if (diff_rc > 0) {
+						mw->shadow_mirror = maddr;
+						mw->shadow_mdx = mdx;
+						mw->shadow_mdy = mdy;
+					}
 				}
 				if (diff_rc < 0)
 					mw->shadow_valid = 0;
+				mw->mirror_clean = 0;
 				s8_qd_copybits_1bpp(s, dr8, vm->ram + sbm.base,
 						    sbm.rb, src_bounds,
 						    sr8, mode, mw->fg_idx,
@@ -4112,6 +4212,7 @@ void mac_trap(MacVM *vm, uint16_t op)
 					S8Surface *fs = &fmw->s8->surface;
 
 					fmw->shadow_valid = 0;
+					fmw->mirror_clean = (diff_rc > 0);
 					apply_clip(vm, fmw, fs);
 					if (use_mask)
 						s8_clip(fs, s8_rect_intersect(
@@ -4571,7 +4672,14 @@ void mac_trap(MacVM *vm, uint16_t op)
 				}
 			}
 		}
-		vm_pump_events(vm, sleep > 60 ? 500 : (int)(sleep * 16));
+		vm_run_vbls_at(vm, me.when);
+		{
+			int wait_ms = sleep > 60 ? 500 : (int)(sleep * 16);
+
+			if (wait_ms > 5 && has_active_vbl(vm))
+				wait_ms = 5;
+			vm_pump_events(vm, wait_ms);
+		}
 		if (vm->ev_head != vm->ev_tail) {
 			me = vm->evq[vm->ev_head];
 			vm->ev_head = (vm->ev_head + 1) % MAC_EVQ_SIZE;

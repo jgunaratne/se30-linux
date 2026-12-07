@@ -67,12 +67,16 @@ static int range_is_unmapped(uint32_t limit)
 uint32_t vm_ticks(void)
 {
 	struct timespec ts;
+	uint64_t sec, us;
 
 	clock_gettime(CLOCK_MONOTONIC, &ts);
-	/* Keep sub-second math in 32-bit unsigned microsecond units so 32-bit
-	 * m68k `long` (tv_nsec * 60) never overflows at 35.8 ms. */
-	return (uint32_t)ts.tv_sec * 60u +
-	       (((uint32_t)ts.tv_nsec / 1000u) * 60u) / 1000000u;
+	/* Match the Classic Mac / ASC 60.154 Hz VBL rate (22257 / 370 Hz)
+	 * without overflowing 64-bit arithmetic, so 370-sample/VBL RealSound
+	 * streams do not slowly drift dry against the 22257 Hz audio FIFO. */
+	sec = (uint64_t)(uint32_t)ts.tv_sec;
+	us = (uint64_t)((uint32_t)ts.tv_nsec / 1000u);
+	return (uint32_t)(sec * 60ULL +
+			  (sec * 57000000ULL + us * 22257ULL) / 370000000ULL);
 }
 
 uint32_t vm_ticks_refresh(MacVM *vm)
@@ -228,6 +232,8 @@ void vm_free(MacVM *vm)
 {
 	int i;
 
+	if (vm->native_m68k)
+		cpu68k_native_set_timer(0);
 	vm_close_all_windows(vm);
 	vm_free_ui_tables(vm);
 	for (i = 0; i < MAC_MAX_RESFILES; i++) {

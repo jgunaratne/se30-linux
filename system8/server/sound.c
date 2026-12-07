@@ -636,11 +636,11 @@ static void asc_worker_loop(int cmd_fd, volatile uint8_t *asc)
 			if (cur_vol > 0) {
 				if (clip_pos < clip.count)
 					want_start = 1;
-				else if (ring.used >= ASC_PREFILL)
+				else if (ring.used >= ASC_PREFILL + 740u)
 					want_start = 1;
 				else if (ring.used > 0 &&
 					 (int32_t)(now_ms() - pcm_wait_start) >=
-						 35)
+						 75)
 					want_start = 1;
 			}
 			if (want_start) {

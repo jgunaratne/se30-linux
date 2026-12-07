@@ -109,6 +109,11 @@ int main(int argc, char **argv)
 	}
 
 	set_oom_score_adj(500);
+	/* Keep Classic slightly below WindowServer priority so a busy-waiting
+	 * 68k loop yields promptly when delivering PCM audio or screen blits. */
+	if (!headless && nice(5) < 0) {
+		/* best effort */
+	}
 
 	if (!s8_mac_probe(app_path, &info)) {
 		fprintf(stderr, "Classic: %s is not a 68k Mac OS application\n",

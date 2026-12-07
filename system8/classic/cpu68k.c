@@ -1411,6 +1411,27 @@ static volatile sig_atomic_t native_trap_sig;
 static MacVM *volatile native_vm;
 static sigjmp_buf *volatile native_jmp_cur;
 static int native_depth;
+static int native_timer_on;
+
+void cpu68k_native_set_timer(int on)
+{
+	struct itimerval it;
+
+	if (on == native_timer_on)
+		return;
+	memset(&it, 0, sizeof(it));
+	if (on) {
+		/* Keep a steady 10 ms (1-jiffy on CONFIG_HZ=100) interval timer
+		 * running without disarm/re-arm drift; 16667 us reset per slice
+		 * rounds up to 20-30 ms (~33 Hz) and starves 60.15 Hz VBLs. */
+		it.it_interval.tv_sec = 0;
+		it.it_interval.tv_usec = 10000;
+		it.it_value.tv_sec = 0;
+		it.it_value.tv_usec = 10000;
+	}
+	if (setitimer(ITIMER_REAL, &it, 0) == 0)
+		native_timer_on = on;
+}
 
 static void __attribute__((noreturn, noinline))
 m68k_enter_guest(const Cpu68k *c)
@@ -1512,7 +1533,6 @@ static int native_run_loop(MacVM *vm, uint32_t stop_pc, int use_stop,
 	MacVM *saved_vm = native_vm;
 	volatile int exits = 0;
 	volatile int cb_alarms = 0;
-	int armed_timer = 0;
 	Cpu68k *c = &vm->cpu;
 
 	if (native_install_sigs() != 0) {
@@ -1521,15 +1541,8 @@ static int native_run_loop(MacVM *vm, uint32_t stop_pc, int use_stop,
 	}
 
 	if (native_depth == 0) {
-		struct itimerval it;
-
 		native_alarm_hit = 0;
-		it.it_interval.tv_sec = 0;
-		it.it_interval.tv_usec = 16667;
-		it.it_value.tv_sec = 0;
-		it.it_value.tv_usec = 16667;
-		if (setitimer(ITIMER_REAL, &it, 0) == 0)
-			armed_timer = 1;
+		cpu68k_native_set_timer(1);
 	}
 	native_depth++;
 	native_vm = vm;
@@ -1576,7 +1589,7 @@ static int native_run_loop(MacVM *vm, uint32_t stop_pc, int use_stop,
 		if (native_trap_sig == SIGALRM) {
 			if (use_stop) {
 				native_alarm_hit = 1;
-				if (++cb_alarms >= 4)
+				if (++cb_alarms >= 8)
 					break;
 				continue;
 			}
@@ -1628,13 +1641,12 @@ static int native_run_loop(MacVM *vm, uint32_t stop_pc, int use_stop,
 	native_jmp_cur = saved_jmp;
 	native_vm = saved_vm;
 	native_depth--;
-	if (armed_timer) {
-		struct itimerval off;
-
-		memset(&off, 0, sizeof(off));
-		setitimer(ITIMER_REAL, &off, 0);
-	}
 	return exits;
+}
+#else
+void cpu68k_native_set_timer(int on)
+{
+	(void)on;
 }
 #endif
 
