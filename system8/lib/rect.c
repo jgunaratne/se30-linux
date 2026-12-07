@@ -6,18 +6,6 @@
 
 #include "s8/gfx.h"
 
-S8Rect s8_rect_intersect(S8Rect a, S8Rect b)
-{
-	int x0 = a.x > b.x ? a.x : b.x;
-	int y0 = a.y > b.y ? a.y : b.y;
-	int x1 = a.x + a.w < b.x + b.w ? a.x + a.w : b.x + b.w;
-	int y1 = a.y + a.h < b.y + b.h ? a.y + a.h : b.y + b.h;
-
-	if (x1 <= x0 || y1 <= y0)
-		return s8_rect(0, 0, 0, 0);
-	return s8_rect(x0, y0, x1 - x0, y1 - y0);
-}
-
 S8Rect s8_rect_union(S8Rect a, S8Rect b)
 {
 	int x0, y0, x1, y1;

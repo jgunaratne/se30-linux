@@ -20,7 +20,7 @@
 typedef struct S8Window S8Window;
 typedef struct S8Control S8Control;
 
-#define S8_DIRTY_RECTS	4
+#define S8_DIRTY_RECTS	16
 
 enum {
 	S8_EV_NONE,

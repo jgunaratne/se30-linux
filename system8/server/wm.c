@@ -692,7 +692,11 @@ void wm_paint(void)
 		}
 		old = s8_clip(&screen, d);
 		menu_draw(d);
-		paint_corners();
+		/* Only where it reaches a corner: a game's window, changed
+		 * thirty times a second in small pieces, is far from them. */
+		if (d.x < 5 || d.y < 5 || d.x + d.w > screen.w - 5 ||
+		    d.y + d.h > screen.h - 5)
+			paint_corners();
 		s8_clip(&screen, old);
 		screen_dirty(d);
 	}

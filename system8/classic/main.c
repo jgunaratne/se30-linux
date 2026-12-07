@@ -109,11 +109,14 @@ int main(int argc, char **argv)
 	}
 
 	set_oom_score_adj(500);
-	/* Keep Classic slightly below WindowServer priority so a busy-waiting
-	 * 68k loop yields promptly when delivering PCM audio or screen blits. */
-	if (!headless && nice(5) < 0) {
-		/* best effort */
-	}
+	/* Classic runs at the window server's own priority. A game spins
+	 * between frames, so below the server it would be stopped for as
+	 * long as the server paints, which on a 16 MHz machine is several
+	 * 60ths of a second: its VBL tasks would not run, and the sound
+	 * that comes out of them would break up. Side by side the two take
+	 * turns, the tasks are a tick or two late at worst, and the sound
+	 * engine's cushion covers that. (Sound does not go by way of the
+	 * server: see s8_sound_pcm.) */
 
 	if (!s8_mac_probe(app_path, &info)) {
 		fprintf(stderr, "Classic: %s is not a 68k Mac OS application\n",

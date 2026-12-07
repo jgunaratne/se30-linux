@@ -228,7 +228,7 @@ int menu_list(char *out, int room);	/* for the tests */
 /* ---- sound.c ---- */
 extern S8SoundCfg sound_cfg;
 
-void sound_open(const char *spec, const char *fb_spec);
+void sound_open(const char *spec, const char *fb_spec, const char *socket);
 void sound_close(void);
 const char *sound_describe(void);
 void sound_rescan(void);

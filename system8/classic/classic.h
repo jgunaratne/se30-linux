@@ -31,6 +31,16 @@
 #define MAC_SCRATCH_BASE	0x00006100u
 #define MAC_SOUNDBUF		0x00006400u	/* 1 KB scratch sound buffer */
 #define MAC_SOUNDBUF_BYTES	740u		/* 370 samples/VBL (even bytes) */
+/* VBL ticks made good at once after a spell of not being run: more than
+ * this many late are not run at all (see vm_ticks_refresh). */
+#define MAC_VBL_CATCHUP		4
+/* ... and how far apart, at the least, those made good are started. */
+#define MAC_VBL_SPACING_US	6000u
+/* A sound that falls silent goes on being sent, as silence, for this many
+ * VBLs (two seconds): a rest in a tune is then part of one unbroken stream,
+ * which the sound engine can keep a steady cushion of, rather than the end
+ * of one sound and the start of the next. */
+#define MAC_SOUND_TAIL_FRAMES	120
 #define MAC_HEAP_BASE		0x00008000u
 
 /* Key Classic Mac OS Low-Memory Global addresses. */
@@ -315,12 +325,16 @@ typedef struct MacVM {
 	MacTE tes[MAC_MAX_TES];
 	MacVBL vbls[MAC_MAX_VBLS];
 	uint32_t last_vbl_tick;
+	uint32_t last_vbl_us;		/* clock when the last VBL was let go */
 	uint32_t last_blit_tick;
 	uint32_t last_pump_tick;
 	uint32_t last_sync_tick;
 	uint32_t step_count;
 	uint32_t last_clk_step;
 	uint32_t cached_ticks;
+	/* Times native execution has gone into the guest, and that count
+	 * when the clock was last read: see vm_ticks_fast. */
+	uint32_t native_entries, last_clk_entries;
 	uint32_t last_time_tick;
 	uint32_t cached_mac_secs;
 	uint32_t last_osev_step;
@@ -367,18 +381,26 @@ typedef struct MacVM {
 int vm_init(MacVM *vm, uint32_t ram_bytes);
 void vm_free(MacVM *vm);
 uint32_t vm_ticks(void);
+uint32_t vm_clock_us(void);
 uint32_t vm_ticks_refresh(MacVM *vm);
 void vm_sync_lowmem_at(MacVM *vm, uint32_t ticks);
 void vm_sync_lowmem(MacVM *vm);
 
 static inline uint32_t vm_ticks_fast(MacVM *vm)
 {
-	if (__builtin_expect(
-		    !vm->native_m68k && vm->cached_ticks != 0 &&
-			    (uint32_t)(vm->step_count - vm->last_clk_step) <
-				    2048u,
-		    1))
-		return vm->cached_ticks;
+	/* The clock is read again only once the program has had time to
+	 * see it change. Interpreted, that is a couple of thousand
+	 * instructions on; native, once it has been run at all since. On an
+	 * SE/30 a read of the clock is a system call of a tenth of a
+	 * millisecond, and handling one 60th of a second can ask for it half
+	 * a dozen times. */
+	if (__builtin_expect(vm->cached_ticks != 0, 1)) {
+		if (vm->native_m68k
+			    ? vm->native_entries == vm->last_clk_entries
+			    : (uint32_t)(vm->step_count - vm->last_clk_step) <
+				      2048u)
+			return vm->cached_ticks;
+	}
 	return vm_ticks_refresh(vm);
 }
 
@@ -543,10 +565,25 @@ void vm_init_lowmem_defaults(MacVM *vm);
 void vm_cache_flush(const MacVM *vm, uint32_t addr, uint32_t len);
 
 /* ---- cpu68k.c ---- */
+/* Counts for S8_CLASSIC_STATS: instructions interpreted, and the signals
+ * that took native execution out of the guest. */
+enum {
+	CPU68K_STAT_STEPS,
+	CPU68K_STAT_ILL,
+	CPU68K_STAT_SEGV,
+	CPU68K_STAT_ALRM,
+	CPU68K_STAT_RET,
+	CPU68K_NSTAT
+};
+extern uint32_t cpu68k_stat[CPU68K_NSTAT];
+#define CPU68K_NFAULT	6
+extern uint32_t cpu68k_fault_pc[CPU68K_NFAULT], cpu68k_fault_n[CPU68K_NFAULT];
+extern uint32_t cpu68k_fault_op[CPU68K_NFAULT], cpu68k_fault_a[CPU68K_NFAULT];
 void cpu68k_step(MacVM *vm);
 int cpu68k_run(MacVM *vm, int max_steps);
 int vm_run_until(MacVM *vm, uint32_t stop_pc, int max_steps);
 void cpu68k_native_set_timer(int on);
+void cpu68k_native_install_ret(MacVM *vm);
 
 /* ---- rsrc.c ---- */
 int vm_resolve_path(const MacVM *vm, const char *mac_name, char *out,
@@ -574,6 +611,7 @@ int vm_get_ind_string(MacVM *vm, int16_t str_id, int16_t index, char *out,
 void mac_trap(MacVM *vm, uint16_t opcode);
 void vm_pump_events(MacVM *vm, int timeout_ms);
 void vm_run_vbls(MacVM *vm);
+int has_active_vbl(const MacVM *vm);
 void vm_close_all_windows(MacVM *vm);
 
 #endif

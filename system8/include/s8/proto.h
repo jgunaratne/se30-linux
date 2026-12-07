@@ -262,7 +262,15 @@ typedef struct {
 	uint32_t id;
 	int16_t x, y;
 	uint16_t w, h;
+	/* Followed by as many more rectangles (S8DamageRect) as the
+	 * message's size has room for: several changed places in a window
+	 * cost one message. */
 } S8WindowDamage;
+
+typedef struct {
+	int16_t x, y;
+	uint16_t w, h;
+} S8DamageRect;
 
 typedef struct {
 	S8Header hdr;

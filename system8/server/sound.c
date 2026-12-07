@@ -70,6 +70,16 @@
 #define ASC_PROACTIVE		100u	/* EASC: 911 + 100 = 1011 < 1023 */
 #define ASC_TAIL_SILENCE	1024u	/* flushes full 1 KB FIFO before stop */
 #define ASC_RING_SIZE		16384u	/* ~0.73 s live PCM ring buffer */
+/* Live PCM comes a 60 Hz frame (370 samples) at a time from a program that
+ * the kernel's 10 ms clock, and the window server's painting, let run late
+ * by a few frames, which it then makes up (classic/mem.c, vm_ticks_refresh).
+ * Playing is held back until this much is waiting, so that late frames find
+ * the chip still fed; if the ring runs dry all the same, it is held again. */
+#define ASC_RING_CUSHION	1110u	/* three frames, 50 ms */
+#define ASC_RING_HOLD_MS	75	/* ... or what there is after this long */
+/* More than this waiting is latency: the producer's clock runs faster than
+ * the chip's, or frames arrived in a burst. Skip ahead to the cushion. */
+#define ASC_RING_HIGH		3330u	/* nine frames, 150 ms */
 #define ASC_WAV_CACHE_MAX	65536u	/* cache small alert WAVs off slow SCSI */
 
 enum {
@@ -108,6 +118,48 @@ static char host_player[64];
 
 static int worker_fd = -1;
 static pid_t worker_pid = -1;
+
+/* Live PCM does not have to come through the server. Beside the server's
+ * socket there is a named pipe, PATH.pcm, that programs write 22257 Hz
+ * 8-bit samples into (lib/app.c, s8_sound_pcm) and the worker reads: a
+ * 60 Hz stream then costs one write and one read a frame, where by way of
+ * the server it was a message, a wake of the server, a second message and
+ * a wake of the worker, which a 16 MHz 68030 cannot afford 60 times a
+ * second. It is there only with a chip to play on; without it, programs
+ * send S8_C_SOUND_PCM as before. */
+static char socket_path[108];
+static char pcm_pipe_path[sizeof(socket_path) + 8];
+static int pcm_pipe_fd = -1;
+
+/* How live playback is holding up, kept where both the server and its
+ * worker process can see it (shared anonymous memory, mapped before the
+ * fork) and reported by "s8ctl sound". */
+typedef struct {
+	uint32_t starts;	/* times the chip was started from idle */
+	uint32_t gaps;		/* holes: silence fed between two sounds */
+	uint32_t gap_samples;	/* ... and how many samples of it */
+	uint32_t fifo_empty;	/* times the chip's FIFO was found run dry */
+	uint32_t trimmed;	/* samples skipped to bound latency */
+	uint32_t direct;	/* samples that came by the PCM pipe */
+	uint32_t dropped;	/* PCM messages the worker's pipe refused */
+} SoundStats;
+
+static SoundStats stats_fallback;
+static SoundStats *wstats = &stats_fallback;
+
+static void stats_map(void)
+{
+	void *p;
+
+	if (wstats != &stats_fallback) {
+		memset(wstats, 0, sizeof(*wstats));
+		return;
+	}
+	p = mmap(0, sizeof(SoundStats), PROT_READ | PROT_WRITE,
+		 MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+	if (p != MAP_FAILED)
+		wstats = p;
+}
 
 static char sound_names[S8_SOUNDS_MAX][S8_SOUND_NAME_MAX];
 static int nsound_names;
@@ -321,38 +373,67 @@ typedef struct {
 	size_t head;
 	size_t tail;
 	size_t used;
+	int hold;		/* not played from until the cushion is there */
+	uint32_t hold_ms;	/* when the first of what is held arrived, or 0 */
 } PcmRing;
 
 static void ring_clear(PcmRing *r)
 {
 	r->head = r->tail = r->used = 0;
+	r->hold = 1;
+	r->hold_ms = 0;
 }
 
 static void ring_push(PcmRing *r, const uint8_t *src, size_t n)
 {
-	size_t i;
+	size_t first;
 
 	if (n >= ASC_RING_SIZE) {
 		src += n - ASC_RING_SIZE;
 		n = ASC_RING_SIZE;
 		ring_clear(r);
 	}
-	while (r->used + n > ASC_RING_SIZE) {
-		r->head = (r->head + 1u) % ASC_RING_SIZE;
-		r->used--;
+	if (r->used + n > ASC_RING_SIZE) {
+		size_t drop = r->used + n - ASC_RING_SIZE;
+
+		r->head = (r->head + drop) % ASC_RING_SIZE;
+		r->used -= drop;
 	}
-	for (i = 0; i < n; i++) {
-		r->data[r->tail] = src[i];
-		r->tail = (r->tail + 1u) % ASC_RING_SIZE;
-		r->used++;
+	first = ASC_RING_SIZE - r->tail;
+	if (first > n)
+		first = n;
+	memcpy(r->data + r->tail, src, first);
+	memcpy(r->data, src + first, n - first);
+	r->tail = (r->tail + n) % ASC_RING_SIZE;
+	r->used += n;
+	if (r->used > ASC_RING_HIGH) {
+		size_t skip = r->used - ASC_RING_CUSHION - 370u;
+
+		r->head = (r->head + skip) % ASC_RING_SIZE;
+		r->used -= skip;
+		wstats->trimmed += (uint32_t)skip;
 	}
+	if (r->hold && !r->hold_ms)
+		r->hold_ms = now_ms() | 1u;
+}
+
+/* Lets a held ring play once its cushion has gathered (a larger one when
+ * the chip is idle, since its FIFO is then primed out of the ring too), or
+ * when what there is has waited long enough: a short sound is all there. */
+static void ring_release(PcmRing *r, size_t cushion)
+{
+	if (!r->hold || !r->used)
+		return;
+	if (r->used >= cushion ||
+	    (int32_t)(now_ms() - r->hold_ms) >= ASC_RING_HOLD_MS)
+		r->hold = 0;
 }
 
 static uint8_t next_mixed_sample(S8Pcm *clip, size_t *clip_pos, PcmRing *ring,
 				 int *had_audio)
 {
 	int have_c = (*clip_pos < clip->count);
-	int have_r = (ring->used > 0);
+	int have_r = (ring->used > 0 && !ring->hold);
 	uint8_t a = 0x80, b = 0x80;
 
 	if (have_c)
@@ -360,7 +441,10 @@ static uint8_t next_mixed_sample(S8Pcm *clip, size_t *clip_pos, PcmRing *ring,
 	if (have_r) {
 		b = ring->data[ring->head];
 		ring->head = (ring->head + 1u) % ASC_RING_SIZE;
-		ring->used--;
+		if (--ring->used == 0) {
+			ring->hold = 1;
+			ring->hold_ms = 0;
+		}
 	}
 	if (!have_c && !have_r) {
 		*had_audio = 0;
@@ -434,23 +518,61 @@ static void asc_feed(volatile uint8_t *asc, S8Pcm *clip, size_t *clip_pos,
 		     PcmRing *ring, size_t n, size_t *tail_silence,
 		     uint8_t *last_sample)
 {
-	size_t i;
+	size_t i = 0;
 
-	for (i = 0; i < n; i++) {
+	while (i < n) {
 		int had = 0;
-		uint8_t s = next_mixed_sample(clip, clip_pos, ring, &had);
+		uint8_t s;
 
+		/* Nothing to mix with: straight from the ring to the chip,
+		 * a run at a time. This is what a game's sound comes to,
+		 * 22257 times a second. */
+		if (*clip_pos >= clip->count && ring->used && !ring->hold) {
+			size_t run = n - i, k;
+			const uint8_t *p = ring->data + ring->head;
+
+			if (run > ring->used)
+				run = ring->used;
+			if (run > ASC_RING_SIZE - ring->head)
+				run = ASC_RING_SIZE - ring->head;
+			for (k = 0; k < run; k++) {
+				s = p[k];
+				asc[ASC_FIFO_A] = s;
+				asc[ASC_FIFO_B] = s;
+			}
+			*last_sample = p[run - 1];
+			ring->head = (ring->head + run) % ASC_RING_SIZE;
+			ring->used -= run;
+			if (!ring->used) {
+				ring->hold = 1;
+				ring->hold_ms = 0;
+			}
+			if (*tail_silence) {
+				wstats->gaps++;
+				wstats->gap_samples += (uint32_t)*tail_silence;
+				*tail_silence = 0;
+			}
+			i += run;
+			continue;
+		}
+		s = next_mixed_sample(clip, clip_pos, ring, &had);
 		asc[ASC_FIFO_A] = s;
 		asc[ASC_FIFO_B] = s;
 		*last_sample = s;
-		if (had)
+		if (had) {
+			if (*tail_silence) {
+				wstats->gaps++;
+				wstats->gap_samples += (uint32_t)*tail_silence;
+			}
 			*tail_silence = 0;
-		else
+		} else {
 			(*tail_silence)++;
+		}
+		i++;
 	}
 }
 
-static void asc_worker_loop(int cmd_fd, volatile uint8_t *asc)
+static void asc_worker_loop(int cmd_fd, int pcm_fd, volatile uint8_t *asc)
 {
 	PcmRing ring;
 	S8Pcm clip = { 0, 0 };
@@ -464,10 +586,11 @@ static void asc_worker_loop(int cmd_fd, volatile uint8_t *asc)
 	int is_easc = (ver & 0xF0) != 0;
 	/* Preserve bit 0 (ANAPWM) configured by the Mac ROM; select stereo. */
 	uint8_t asc_ctrl = (uint8_t)((asc[ASC_CONTROL] & 0x01u) | 0x02u);
-	uint32_t last_feed = 0, last_half_ms = 0, pcm_wait_start = 0;
+	uint32_t last_feed = 0, last_half_ms = 0;
 	struct sched_param sp;
 
 	memset(&ring, 0, sizeof(ring));
+	ring_clear(&ring);
 	cache_path[0] = 0;
 	memset(&sp, 0, sizeof(sp));
 	sp.sched_priority = 50;
@@ -481,11 +604,17 @@ static void asc_worker_loop(int cmd_fd, volatile uint8_t *asc)
 
 	for (;;) {
 		struct pollfd pfd = { cmd_fd, POLLIN, 0 };
+		struct pollfd both[2] = { { cmd_fd, POLLIN, 0 },
+					  { pcm_fd, POLLIN, 0 } };
 		int timeout = active ? 1 : (ring.used > 0 ? 10 : -1);
 		int quit = 0;
 
-		if (poll(&pfd, 1, timeout) > 0 &&
-		    (pfd.revents & (POLLIN | POLLHUP))) {
+		/* While the chip plays, this loop comes round every clock
+		 * tick as it is, and takes what is in the PCM pipe then:
+		 * only when idle does a frame arriving have to wake it. */
+		if (poll(both, (pcm_fd >= 0 && !active) ? 2 : 1, timeout) > 0)
+			pfd.revents = both[0].revents;
+		if (pfd.revents & (POLLIN | POLLHUP)) {
 			do {
 				WorkerCmd cmd;
 
@@ -508,7 +637,6 @@ static void asc_worker_loop(int cmd_fd, volatile uint8_t *asc)
 							active = 0;
 						}
 						tail_silence = 0;
-						pcm_wait_start = 0;
 						blind_refills = 0;
 						s8_pcm_free(&clip);
 						clip_pos = 0;
@@ -613,9 +741,6 @@ static void asc_worker_loop(int cmd_fd, volatile uint8_t *asc)
 						cur_vol = cmd.volume;
 						ring_push(&ring, cmd.u.pcm,
 							  cmd.len);
-						if (!active && !pcm_wait_start)
-							pcm_wait_start =
-								now_ms();
 						if (active)
 							asc[ASC_VOLUME] =
 								asc_vol_reg(
@@ -630,17 +755,29 @@ static void asc_worker_loop(int cmd_fd, volatile uint8_t *asc)
 		if (quit)
 			break;
 
+		if (pcm_fd >= 0) {
+			uint8_t buf[1480];
+			ssize_t got;
+
+			while ((got = read(pcm_fd, buf, sizeof(buf))) > 0) {
+				wstats->direct += (uint32_t)got;
+				if (cur_vol > 0)
+					ring_push(&ring, buf, (size_t)got);
+				if ((size_t)got < sizeof(buf))
+					break;
+			}
+		}
+
+		ring_release(&ring, active ? ASC_RING_CUSHION
+					   : ASC_PREFILL + ASC_RING_CUSHION);
+
 		if (!active) {
 			int want_start = 0;
 
 			if (cur_vol > 0) {
 				if (clip_pos < clip.count)
 					want_start = 1;
-				else if (ring.used >= ASC_PREFILL + 740u)
-					want_start = 1;
-				else if (ring.used > 0 &&
-					 (int32_t)(now_ms() - pcm_wait_start) >=
-						 75)
+				else if (ring.used > 0 && !ring.hold)
 					want_start = 1;
 			}
 			if (want_start) {
@@ -654,8 +791,8 @@ static void asc_worker_loop(int cmd_fd, volatile uint8_t *asc)
 				proactive_done = 1;	/* already at 920 */
 				underflow_probed = 0;
 				blind_refills = 0;
-				pcm_wait_start = 0;
 				active = 1;
+				wstats->starts++;
 			}
 		} else if (!is_easc) {
 			/* Original SE/30 / Mac II ASC (344S0053/344S0063):
@@ -674,6 +811,9 @@ static void asc_worker_loop(int cmd_fd, volatile uint8_t *asc)
 						      ? ASC_PREFILL
 						      : ASC_REFILL_ORIG;
 
+				if (want == ASC_PREFILL)
+					wstats->fifo_empty++;
+
 				asc_feed(asc, &clip, &clip_pos, &ring, want,
 					 &tail_silence, &last_sample);
 				last_feed = now;
@@ -685,7 +825,6 @@ static void asc_worker_loop(int cmd_fd, volatile uint8_t *asc)
 					last_sample = 0x80;
 					active = 0;
 					tail_silence = 0;
-					pcm_wait_start = 0;
 					s8_pcm_free(&clip);
 					clip_pos = 0;
 				}
@@ -695,7 +834,6 @@ static void asc_worker_loop(int cmd_fd, volatile uint8_t *asc)
 					last_sample = 0x80;
 					active = 0;
 					tail_silence = 0;
-					pcm_wait_start = 0;
 					blind_refills = 0;
 					s8_pcm_free(&clip);
 					clip_pos = 0;
@@ -711,7 +849,6 @@ static void asc_worker_loop(int cmd_fd, volatile uint8_t *asc)
 						last_sample = 0x80;
 						active = 0;
 						tail_silence = 0;
-						pcm_wait_start = 0;
 						blind_refills = 0;
 						s8_pcm_free(&clip);
 						clip_pos = 0;
@@ -728,6 +865,9 @@ static void asc_worker_loop(int cmd_fd, volatile uint8_t *asc)
 						      ? ASC_PREFILL
 						      : ASC_REFILL_EASC;
 
+				if (st & ASC_IRQ_A_FULLEMPTY)
+					wstats->fifo_empty++;
+
 				asc_feed(asc, &clip, &clip_pos, &ring, want,
 					 &tail_silence, &last_sample);
 				last_feed = now;
@@ -740,7 +880,6 @@ static void asc_worker_loop(int cmd_fd, volatile uint8_t *asc)
 					last_sample = 0x80;
 					active = 0;
 					tail_silence = 0;
-					pcm_wait_start = 0;
 					s8_pcm_free(&clip);
 					clip_pos = 0;
 				}
@@ -761,7 +900,6 @@ static void asc_worker_loop(int cmd_fd, volatile uint8_t *asc)
 					last_sample = 0x80;
 					active = 0;
 					tail_silence = 0;
-					pcm_wait_start = 0;
 					s8_pcm_free(&clip);
 					clip_pos = 0;
 				}
@@ -789,7 +927,6 @@ static void asc_worker_loop(int cmd_fd, volatile uint8_t *asc)
 						last_sample = 0x80;
 						active = 0;
 						tail_silence = 0;
-						pcm_wait_start = 0;
 						s8_pcm_free(&clip);
 						clip_pos = 0;
 					}
@@ -800,7 +937,6 @@ static void asc_worker_loop(int cmd_fd, volatile uint8_t *asc)
 				last_sample = 0x80;
 				active = 0;
 				tail_silence = 0;
-				pcm_wait_start = 0;
 				s8_pcm_free(&clip);
 				clip_pos = 0;
 				ring_clear(&ring);
@@ -1014,12 +1150,15 @@ static void worker_loop(int cmd_fd, volatile uint8_t *asc)
 	signal(SIGPIPE, SIG_IGN);
 	signal(SIGCHLD, SIG_DFL);
 	if (asc)
-		asc_worker_loop(cmd_fd, asc);
+		asc_worker_loop(cmd_fd, pcm_pipe_fd, asc);
 	else
 		host_worker_loop(cmd_fd);
 	close(cmd_fd);
 	_exit(0);
 }
+
+static void send_worker(const WorkerCmd *cmd, int nonblock);
+static void pcm_pipe_open(void);
 
 static int start_worker(volatile uint8_t *asc)
 {
@@ -1039,7 +1178,7 @@ static int start_worker(volatile uint8_t *asc)
 
 		/* Do not hold the server's sockets or framebuffer open. */
 		for (fd = 3; fd < 128; fd++)
-			if (fd != pfd[0])
+			if (fd != pfd[0] && fd != pcm_pipe_fd)
 				close(fd);
 		worker_loop(pfd[0], asc);
 	}
@@ -1048,7 +1187,46 @@ static int start_worker(volatile uint8_t *asc)
 		munmap((void *)asc, ASC_MAP_SIZE);
 	worker_fd = pfd[1];
 	worker_pid = pid;
+	{
+		/* The worker starts out not knowing how loud to be. */
+		WorkerCmd cmd;
+
+		memset(&cmd, 0, sizeof(cmd));
+		cmd.cmd = WCMD_VOLUME;
+		cmd.volume = sound_cfg.muted ? 0 : sound_cfg.volume;
+		send_worker(&cmd, 0);
+	}
 	return 0;
+}
+
+static void pcm_pipe_close(void)
+{
+	if (pcm_pipe_fd >= 0) {
+		close(pcm_pipe_fd);
+		pcm_pipe_fd = -1;
+	}
+	if (pcm_pipe_path[0]) {
+		unlink(pcm_pipe_path);
+		pcm_pipe_path[0] = 0;
+	}
+}
+
+/* Both ends are opened here, so that a program's write never finds the
+ * pipe without a reader, whatever becomes of the worker. */
+static void pcm_pipe_open(void)
+{
+	pcm_pipe_close();
+	if (!socket_path[0])
+		return;
+	snprintf(pcm_pipe_path, sizeof(pcm_pipe_path), "%s.pcm", socket_path);
+	unlink(pcm_pipe_path);
+	if (mkfifo(pcm_pipe_path, 0600) == 0)
+		pcm_pipe_fd = open(pcm_pipe_path,
+				   O_RDWR | O_NONBLOCK | O_CLOEXEC);
+	if (pcm_pipe_fd < 0) {
+		unlink(pcm_pipe_path);
+		pcm_pipe_path[0] = 0;
+	}
 }
 
 static volatile uint8_t *open_asc_mmio(unsigned long phys, uint8_t *ver_out);
@@ -1081,8 +1259,10 @@ static void send_worker(const WorkerCmd *cmd, int nonblock)
 	if (nonblock) {
 		struct pollfd pfd = { worker_fd, POLLOUT, 0 };
 
-		if (poll(&pfd, 1, 0) <= 0 || !(pfd.revents & POLLOUT))
+		if (poll(&pfd, 1, 0) <= 0 || !(pfd.revents & POLLOUT)) {
+			wstats->dropped++;
 			return;
+		}
 	}
 	if (write(worker_fd, cmd, sizeof(*cmd)) != (ssize_t)sizeof(*cmd)) {
 		close(worker_fd);
@@ -1157,7 +1337,7 @@ static int find_host_player(char *out, int size)
 
 /* ---- public server interface ---- */
 
-void sound_open(const char *spec, const char *fb_spec)
+void sound_open(const char *spec, const char *fb_spec, const char *socket)
 {
 	volatile uint8_t *asc = 0;
 	int want_auto = !spec || !*spec || !strcmp(spec, "auto");
@@ -1171,6 +1351,8 @@ void sound_open(const char *spec, const char *fb_spec)
 	pcm_samples_count = 0;
 	last_played[0] = 0;
 	playing_until_ms = 0;
+	stats_map();
+	snprintf(socket_path, sizeof(socket_path), "%s", socket ? socket : "");
 
 	sound_prefs_load();
 
@@ -1206,6 +1388,7 @@ void sound_open(const char *spec, const char *fb_spec)
 				 "%s@0x%lx",
 				 (ver & 0xF0) ? "easc" : "asc", phys);
 			sound_cfg.hw_available = 1;
+			pcm_pipe_open();
 			/* Fork the ASC worker now, before screen_open() and
 			 * any client windows exist, so it never inherits or
 			 * COW-duplicates screen/window mappings on 8 MB Macs. */
@@ -1243,6 +1426,7 @@ void sound_close(void)
 	if (worker_pid > 0) {
 		worker_pid = -1;
 	}
+	pcm_pipe_close();
 	backend = BE_NONE;
 }
 
@@ -1417,10 +1601,14 @@ int sound_status(char *out, int room)
 	return snprintf(out, room,
 			"sound\tvolume=%u\tmuted=%u\talert=%s\tbackend=%s\t"
 			"hw=%u\tplays=%u\tflashes=%u\tlast=%s\tplaying=%d\t"
-			"pcm=%lu\n",
+			"pcm=%lu\tstarts=%u\tgaps=%u\tgap_samples=%u\t"
+			"fifo_empty=%u\ttrimmed=%u\tdropped=%u\n",
 			sound_cfg.volume, sound_cfg.muted, sound_cfg.alert,
 			backend_desc, sound_cfg.hw_available, play_count,
-			flash_count, last_played, playing, pcm_samples_count);
+			flash_count, last_played, playing,
+			pcm_samples_count + wstats->direct,
+			wstats->starts, wstats->gaps, wstats->gap_samples,
+			wstats->fifo_empty, wstats->trimmed, wstats->dropped);
 }
 
 int sound_list_text(char *out, int room)

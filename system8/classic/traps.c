@@ -74,33 +74,75 @@ static S8Surface *cur_surface(MacVM *vm, MacWin **mw_out)
 	return (mw && mw->s8) ? &mw->s8->surface : 0;
 }
 
+/* A long word that may sit at any even (or odd) address. */
+typedef uint32_t __attribute__((may_alias, aligned(1))) u32_any;
+
 static int rows_equal(const uint8_t *a, const uint8_t *b, int n)
 {
-	int i = 0;
+	const u32_any *wa = (const u32_any *)a, *wb = (const u32_any *)b;
+	int i, words = n >> 2;
 
-	for (; i + 4 <= n; i += 4) {
-		uint32_t wa, wb;
-
-		memcpy(&wa, a + i, 4);
-		memcpy(&wb, b + i, 4);
-		if (wa != wb)
+	/* The loop a frame's unchanged rows go through, 16 times a row on
+	 * an SE/30's screen: kept to a load, a compare and a branch. */
+	for (i = 0; i < words; i++)
+		if (wa[i] != wb[i])
 			return 0;
-	}
-	for (; i < n; i++)
+	for (i = words << 2; i < n; i++)
 		if (a[i] != b[i])
 			return 0;
 	return 1;
 }
 
+/* At most this many rectangles come out of copybits_dirty_diff, and it
+ * looks at no more than CB_SEARCH_RECTS on the way (merging them two at a
+ * time costs the square of their number). */
+#define CB_MAX_RECTS	12
+#define CB_SEARCH_RECTS	24
+
+/* Merges the two of rects[0..n) whose union adds least area, n > 1. */
+static void cb_merge_closest(S8Rect *rects, int n)
+{
+	long best = -1;
+	int bi = 0, bj = 1, i, j;
+
+	for (i = 0; i < n; i++)
+		for (j = i + 1; j < n; j++) {
+			S8Rect u = s8_rect_union(rects[i], rects[j]);
+			long extra = (long)u.w * u.h -
+				     (long)rects[i].w * rects[i].h -
+				     (long)rects[j].w * rects[j].h;
+
+			if (best < 0 || extra < best) {
+				best = extra;
+				bi = i;
+				bj = j;
+			}
+		}
+	rects[bi] = s8_rect_union(rects[bi], rects[bj]);
+	rects[bj] = rects[n - 1];
+}
+
 /*
  * Diff a 1-bpp srcCopy offscreen->window blit against the window's shadow
- * copy of the last 1-bpp frame. Returns 0 if unchanged (skip blit), 1 if
- * *sr8 and *dr8 were narrowed to the changed bounding box (or initialized on the
- * first frame), or -1 if this blit is not eligible for shadow tracking.
+ * copy of the last 1-bpp frame, and bring the shadow up to date.
+ *
+ * A game redraws its whole window each frame, and between frames only its
+ * sprites change: a figure here, a bat over there. What changed is found
+ * a tile at a time (32 pixels by 8 rows, compared a long word at a time),
+ * and handed back as up to CB_MAX_RECTS rectangles in window coordinates
+ * (out[], *nout) that cover it. Only those are then turned into 8-bit
+ * pixels here and put on the screen by the window server, which on an
+ * SE/30 is most of what a frame costs: one rectangle around two sprites on
+ * opposite sides of the screen would have it all redrawn.
+ *
+ * Returns 0 if nothing changed (skip the blit), 1 with out[] filled (the
+ * whole of *dr8 on the first frame), or -1 if this blit is not eligible
+ * for shadow tracking.
  */
 static int copybits_dirty_diff(MacWin *mw, S8Surface *s,
 			       const uint8_t *src_bits, int src_rb,
-			       S8Rect src_bounds, S8Rect *sr8, S8Rect *dr8)
+			       S8Rect src_bounds, const S8Rect *sr8,
+			       const S8Rect *dr8, S8Rect *out, int *nout)
 {
 	int rx0 = sr8->x - src_bounds.x;
 	int ry0 = sr8->y - src_bounds.y;
@@ -150,50 +192,193 @@ static int copybits_dirty_diff(MacWin *mw, S8Surface *s,
 		mw->shadow_fg = mw->fg_idx;
 		mw->shadow_bg = mw->bg_idx;
 		mw->shadow_valid = 1;
+		out[0] = *dr8;
+		*nout = 1;
 		return 1;
 	}
 
 	{
-		int min_y = sr8->h, max_y = -1;
-		int min_bx = copy_rb, max_bx = -1;
+		/* Columns of colb bytes, at most 32 of them, so that a band
+		 * of rows has its changed columns in one long word. */
+		int colb = 4, ncol, nband = (sr8->h + 7) >> 3, b;
+		uint32_t bandmask[nband];
+		int16_t band_y0[nband], band_y1[nband];
+		S8Rect found[CB_SEARCH_RECTS];
+		int nfound = 0, overflow = 0, i;
+		uint32_t any = 0;
 
+		while ((copy_rb + colb - 1) / colb > 32)
+			colb <<= 1;
+		ncol = (copy_rb + colb - 1) / colb;
+		for (b = 0; b < nband; b++) {
+			bandmask[b] = 0;
+			band_y0[b] = 8;
+			band_y1[b] = -1;
+		}
 		for (y = 0; y < sr8->h; y++) {
 			const uint8_t *srow = src_bits +
 				(size_t)(ry0 + y) * (size_t)src_rb +
 				(size_t)bx_off;
 			uint8_t *shrow = mw->copybits_shadow +
 				(size_t)y * (size_t)copy_rb;
-			int bx0, bx1;
+			uint32_t m = 0;
+			int c, o;
 
 			if (rows_equal(srow, shrow, copy_rb))
 				continue;
-			for (bx0 = 0; bx0 < copy_rb && srow[bx0] == shrow[bx0];
-			     bx0++)
-				;
-			for (bx1 = copy_rb - 1;
-			     bx1 > bx0 && srow[bx1] == shrow[bx1]; bx1--)
-				;
-			if (y < min_y)
-				min_y = y;
-			max_y = y;
-			if (bx0 < min_bx)
-				min_bx = bx0;
-			if (bx1 > max_bx)
-				max_bx = bx1;
-			memcpy(shrow + bx0, srow + bx0,
-			       (size_t)(bx1 - bx0 + 1));
-		}
-		if (max_y < 0)
-			return 0;
-		{
-			int dx0 = min_bx * 8;
-			int dw = (max_bx - min_bx + 1) * 8;
-			int dy0 = min_y;
-			int dh = max_y - min_y + 1;
+			if (colb == 4) {
+				/* A long word a column: compared, and copied
+				 * over if changed, in place. */
+				for (c = 0, o = 0; o + 4 <= copy_rb;
+				     c++, o += 4) {
+					uint32_t a, b2;
 
-			*sr8 = s8_rect(sr8->x + dx0, sr8->y + dy0, dw, dh);
-			*dr8 = s8_rect(dr8->x + dx0, dr8->y + dy0, dw, dh);
+					memcpy(&a, srow + o, 4);
+					memcpy(&b2, shrow + o, 4);
+					if (a != b2) {
+						m |= 1u << c;
+						memcpy(shrow + o, &a, 4);
+					}
+				}
+				for (; o < copy_rb; o++)
+					if (srow[o] != shrow[o]) {
+						m |= 1u << c;
+						shrow[o] = srow[o];
+					}
+			} else {
+				for (c = 0, o = 0; c < ncol; c++, o += colb) {
+					int len = copy_rb - o < colb
+						? copy_rb - o : colb;
+
+					if (rows_equal(srow + o, shrow + o, len))
+						continue;
+					m |= 1u << c;
+					memcpy(shrow + o, srow + o, (size_t)len);
+				}
+			}
+			if (!m)
+				continue;
+			b = y >> 3;
+			bandmask[b] |= m;
+			if (band_y0[b] > (y & 7))
+				band_y0[b] = (int16_t)(y & 7);
+			band_y1[b] = (int16_t)(y & 7);
+			any |= m;
 		}
+		if (!any)
+			return 0;
+
+		/*
+		 * Runs of changed columns in each band of rows; a run that
+		 * has the same columns as one in the band above carries
+		 * that rectangle on down. A rectangle's top and bottom go no
+		 * further than the first and last changed rows of its bands.
+		 */
+	again:
+		{
+			int open[32], nopen = 0;	/* indexes into found[] */
+			int ostart[32], oend[32];
+
+			for (b = 0; b < nband && !overflow; b++) {
+				uint32_t m = bandmask[b];
+				int nnew = 0, nstart[32], nend[32], nidx[32];
+				int c = 0;
+
+				while (m >> c) {
+					int c1;
+
+					while (!((m >> c) & 1u))
+						c++;
+					c1 = c;
+					while (c1 + 1 < 32 && ((m >> (c1 + 1)) & 1u))
+						c1++;
+					nstart[nnew] = c;
+					nend[nnew] = c1;
+					nidx[nnew] = -1;
+					for (i = 0; i < nopen; i++)
+						if (ostart[i] == c && oend[i] == c1)
+							nidx[nnew] = open[i];
+					if (nidx[nnew] < 0) {
+						int x0 = c * colb * 8;
+						int x1 = (c1 + 1) * colb;
+
+						if (x1 > copy_rb)
+							x1 = copy_rb;
+						if (nfound == CB_SEARCH_RECTS) {
+							overflow = 1;
+							break;
+						}
+						nidx[nnew] = nfound;
+						found[nfound++] = s8_rect(
+							x0, b * 8 + band_y0[b],
+							x1 * 8 - x0, 0);
+					}
+					found[nidx[nnew]].h =
+						b * 8 + band_y1[b] + 1 -
+						found[nidx[nnew]].y;
+					nnew++;
+					c = c1 + 1;
+					if (c >= 32)
+						break;
+				}
+				for (i = 0; i < nnew; i++) {
+					open[i] = nidx[i];
+					ostart[i] = nstart[i];
+					oend[i] = nend[i];
+				}
+				nopen = nnew;
+			}
+		}
+		if (overflow && colb < copy_rb) {
+			/* Changes all over: try again with columns twice as
+			 * wide, so that neighbouring changes run together. */
+			for (b = 0; b < nband; b++) {
+				uint32_t m = bandmask[b], w = 0;
+
+				for (i = 0; i < 16; i++)
+					if (m & (3u << (2 * i)))
+						w |= 1u << i;
+				bandmask[b] = w;
+			}
+			colb <<= 1;
+			ncol = (ncol + 1) >> 1;
+			overflow = 0;
+			nfound = 0;
+			any = 0;
+			for (b = 0; b < nband; b++)
+				any |= bandmask[b];
+			goto again;
+		}
+		if (overflow) {
+			/* Changes all over: one rectangle round them. */
+			int top = -1, bot = -1, c0 = 32, c1 = -1, x1;
+
+			for (b = 0; b < nband; b++) {
+				if (!bandmask[b])
+					continue;
+				if (top < 0)
+					top = b * 8 + band_y0[b];
+				bot = b * 8 + band_y1[b];
+			}
+			for (i = 0; i < 32; i++)
+				if ((any >> i) & 1u) {
+					if (c0 > i)
+						c0 = i;
+					c1 = i;
+				}
+			x1 = (c1 + 1) * colb;
+			if (x1 > copy_rb)
+				x1 = copy_rb;
+			found[0] = s8_rect(c0 * colb * 8, top,
+					   x1 * 8 - c0 * colb * 8,
+					   bot + 1 - top);
+			nfound = 1;
+		}
+		while (nfound > CB_MAX_RECTS)
+			cb_merge_closest(found, nfound--);
+		for (i = 0; i < nfound; i++)
+			out[i] = s8_rect_offset(found[i], dr8->x, dr8->y);
+		*nout = nfound;
 		return 1;
 	}
 }
@@ -302,17 +487,54 @@ static inline void bm1_apply_bit(MacVM *vm, const OffBM *bm, int x, int y,
 static void bm1_fill_rect(MacVM *vm, const OffBM *bm, S8Rect r, int mode,
 			  const uint8_t pat[8])
 {
+	/* Eight pixels at a time, as bm1_apply_bit would do them one by one:
+	 * a game that erases its whole offscreen picture each frame (172
+	 * thousand pixels) would otherwise spend a second over it on an
+	 * SE/30. */
 	S8Rect c = s8_rect_intersect(r, bm->clip);
-	int x, y;
+	int maxw = bm->rb * 8 < bm->br - bm->bl ? bm->rb * 8 : bm->br - bm->bl;
+	int sh = bm->bl & 7, base = mode & 3, y;
 
+	c = s8_rect_intersect(c, s8_rect(bm->bl, bm->bt, maxw, bm->bb - bm->bt));
 	if (s8_rect_empty(c))
 		return;
 	for (y = c.y; y < c.y + c.h; y++) {
-		uint8_t row = pat[y & 7];
+		uint8_t p = pat[y & 7];
+		uint8_t *row = vm->ram + bm->base +
+			       (size_t)(y - bm->bt) * (size_t)bm->rb;
+		int rx0 = c.x - bm->bl, rx1 = c.x + c.w - bm->bl - 1;
+		int b0 = rx0 >> 3, b1 = rx1 >> 3, b;
+		uint8_t m0 = (uint8_t)(0xFFu >> (rx0 & 7));
+		uint8_t m1 = (uint8_t)(0xFFu << (7 - (rx1 & 7)));
 
-		for (x = c.x; x < c.x + c.w; x++)
-			bm1_apply_bit(vm, bm, x, y, (row >> (7 - (x & 7))) & 1,
-				      mode & 7);
+		/* The pattern lines up with the port's coordinates, which
+		 * need not start on a byte of the bitmap. */
+		if (sh)
+			p = (uint8_t)(p << sh | p >> (8 - sh));
+		if (mode & 4)
+			p = (uint8_t)~p;
+		for (b = b0; b <= b1; b++) {
+			uint8_t m = 0xFF, *d = row + b;
+
+			if (b == b0)
+				m &= m0;
+			if (b == b1)
+				m &= m1;
+			switch (base) {
+			case 0: /* Copy */
+				*d = (uint8_t)((*d & ~m) | (p & m));
+				break;
+			case 1: /* Or */
+				*d |= (uint8_t)(p & m);
+				break;
+			case 2: /* Xor */
+				*d ^= (uint8_t)(p & m);
+				break;
+			case 3: /* Bic */
+				*d &= (uint8_t)~(p & m);
+				break;
+			}
+		}
 	}
 }
 
@@ -1575,7 +1797,81 @@ static void write_guest_event(MacVM *vm, uint32_t addr, const MacEvent *e);
 static void expand_params(const MacVM *vm, const char *in, char *out,
 			  size_t room);
 
-static int has_active_vbl(const MacVM *vm)
+/* S8_CLASSIC_STATS=1: every five seconds, say on stderr how well the 60 Hz
+ * clock and the sound that hangs off it are being kept up with. */
+static struct {
+	int on;				/* 0 unknown, 1 on, -1 off */
+	uint32_t t0_ms, last_ms;
+	uint32_t ticks, vbls, dropped, frames, late[5];
+	uint32_t max_gap_ms, vbl_us, traps, blits, blit_us, pumps, pump_us;
+	uint32_t vbl_steps, emit_us, masked, blit_px, blit_full;
+} cstat;
+
+static uint32_t cstat_us(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint32_t)ts.tv_sec * 1000000u + (uint32_t)(ts.tv_nsec / 1000);
+}
+
+static int cstat_on(void)
+{
+	if (__builtin_expect(cstat.on == 0, 0)) {
+		const char *e = getenv("S8_CLASSIC_STATS");
+
+		cstat.on = (e && *e == '1') ? 1 : -1;
+		cstat.t0_ms = cstat.last_ms = cstat_us() / 1000u;
+	}
+	return cstat.on > 0;
+}
+
+static void cstat_report(void)
+{
+	uint32_t now = cstat_us() / 1000u;
+	uint32_t gap = now - cstat.last_ms;
+
+	cstat.last_ms = now;
+	if (gap > cstat.max_gap_ms)
+		cstat.max_gap_ms = gap;
+	if (now - cstat.t0_ms < 5000u)
+		return;
+	fprintf(stderr,
+		"classic-stats: %u ms: ticks=%u vbls=%u dropped=%u pcm=%u "
+		"late1=%u late2=%u late3=%u late4=%u max_gap=%u ms "
+		"vbl=%u ms traps=%u blits=%u blit=%u ms pumps=%u pump=%u ms "
+		"interp=%u sigill=%u sigsegv=%u sigalrm=%u ret=%u vbl_steps=%u emit=%u ms masked=%u blit_px=%u of %u\n",
+		now - cstat.t0_ms, cstat.ticks, cstat.vbls, cstat.dropped,
+		cstat.frames, cstat.late[1], cstat.late[2], cstat.late[3],
+		cstat.late[4], cstat.max_gap_ms, cstat.vbl_us / 1000u,
+		cstat.traps, cstat.blits, cstat.blit_us / 1000u, cstat.pumps,
+		cstat.pump_us / 1000u, cpu68k_stat[CPU68K_STAT_STEPS],
+		cpu68k_stat[CPU68K_STAT_ILL], cpu68k_stat[CPU68K_STAT_SEGV],
+		cpu68k_stat[CPU68K_STAT_ALRM], cpu68k_stat[CPU68K_STAT_RET],
+		cstat.vbl_steps,
+		cstat.emit_us / 1000u, cstat.masked, cstat.blit_px,
+		cstat.blit_full);
+	memset(cpu68k_stat, 0, sizeof(cpu68k_stat));
+	{
+		int i;
+
+		for (i = 0; i < CPU68K_NFAULT; i++) {
+			uint32_t pc = cpu68k_fault_pc[i];
+
+			if (!cpu68k_fault_n[i])
+				continue;
+			fprintf(stderr, "classic-fault: pc=%06x op=%08x "
+				"a=%08x n=%u\n", pc, cpu68k_fault_op[i],
+				cpu68k_fault_a[i], cpu68k_fault_n[i]);
+			cpu68k_fault_n[i] = 0;
+		}
+	}
+	memset(&cstat.ticks, 0,
+	       sizeof(cstat) - offsetof(__typeof__(cstat), ticks));
+	cstat.t0_ms = now;
+}
+
+int has_active_vbl(const MacVM *vm)
 {
 	int i;
 
@@ -1596,8 +1892,11 @@ void vm_pump_events(MacVM *vm, int timeout_ms)
 	int n = 0;
 	int paused_timer = 0;
 
+	uint32_t st0;
+
 	if (vm->headless)
 		return;
+	st0 = cstat.on > 0 ? cstat_us() : 0;
 	s8_update();
 	if (vm->native_m68k && timeout_ms >= 25 && !has_active_vbl(vm)) {
 		cpu68k_native_set_timer(0);
@@ -1771,24 +2070,67 @@ void vm_pump_events(MacVM *vm, int timeout_ms)
 	}
 	vm->last_pump_tick = now;
 	vm_sync_lowmem_at(vm, now);
+	if (cstat.on > 0) {
+		cstat.pumps++;
+		cstat.pump_us += cstat_us() - st0;
+	}
 }
 
 /* ---- VBL Task Queue (_VInstall / _VRemove) ---- */
+
+/*
+ * PCM bound for the sound engine waits here until it is MAC_PCM_BATCH
+ * VBLs' worth. Each write to its pipe wakes the sound engine, and on an
+ * SE/30 that costs some two milliseconds whatever the size: sixty a second
+ * was an eighth of the machine. Two at a time is 33 ms of sound, within
+ * the 50 ms the engine keeps in hand (ASC_RING_CUSHION in server/sound.c).
+ */
+#define MAC_PCM_BATCH	2
+static uint8_t pcm_batch[370 * MAC_PCM_BATCH];
+static int pcm_batched;
+
+static void vm_flush_pcm(MacVM *vm)
+{
+	uint32_t t0;
+
+	if (!pcm_batched)
+		return;
+	t0 = cstat.on > 0 ? cstat_us() : 0;
+	if (!vm->headless)
+		s8_sound_pcm(pcm_batch, pcm_batched);
+	pcm_batched = 0;
+	if (cstat.on > 0)
+		cstat.emit_us += cstat_us() - t0;
+}
 
 static void vm_emit_pcm(MacVM *vm, const uint8_t *pcm, int count)
 {
 	if (!pcm || count <= 0)
 		return;
+	cstat.frames++;
 	vm->sound_frames_sent++;
-	if (vm->sound_cb)
+	if (vm->sound_cb) {
 		vm->sound_cb(pcm, count, vm->sound_cb_user);
-	else if (!vm->headless)
+		return;
+	}
+	if (vm->headless)
+		return;
+	if (pcm_batched + count > (int)sizeof(pcm_batch))
+		vm_flush_pcm(vm);
+	if (count > (int)sizeof(pcm_batch)) {
 		s8_sound_pcm(pcm, count);
+		return;
+	}
+	memcpy(pcm_batch + pcm_batched, pcm, (size_t)count);
+	pcm_batched += count;
+	if (pcm_batched >= (int)sizeof(pcm_batch))
+		vm_flush_pcm(vm);
 }
 
 static void vm_run_one_vbl(MacVM *vm)
 {
 	uint8_t sound_snap[MAC_SOUNDBUF_BYTES];
+	uint32_t sent_before = vm->sound_frames_sent;
 	int ran_native = 0;
 	int i;
 
@@ -1851,7 +2193,9 @@ static void vm_run_one_vbl(MacVM *vm)
 				}
 			} else {
 				vm_run_until(vm, MAC_CALLBACK_RET, 50000);
-				if (vm->native_m68k && !vm->sound_wr_seen) {
+				if (vm->native_m68k && !vm->sound_wr_seen &&
+				    !rows_equal(vm->ram + MAC_SOUNDBUF, sound_snap,
+						MAC_SOUNDBUF_BYTES)) {
 					int k;
 
 					for (k = 0; k < (int)MAC_SOUNDBUF_BYTES;
@@ -1889,18 +2233,26 @@ static void vm_run_one_vbl(MacVM *vm)
 					 : 0;
 		int loud = 0;
 
-		for (i = 0; i < 370; i++) {
-			uint32_t off = (start + (uint32_t)i * 2u) %
-				       MAC_SOUNDBUF_BYTES;
-			uint8_t s = vm->ram[MAC_SOUNDBUF + off];
-			int d = (int)s - 0x80;
+		const uint8_t *buf = vm->ram + MAC_SOUNDBUF;
+		uint32_t off = start & ~1u;
+		/* The even bytes from off to the end, then from the start. */
+		int n1 = (int)((MAC_SOUNDBUF_BYTES - off) / 2u);
+		const uint8_t *p = buf + off;
 
+		if (n1 > 370)
+			n1 = 370;
+		for (i = 0; i < 370; i++, p += 2) {
+			uint8_t s;
+
+			if (i == n1)
+				p = buf;
+			s = *p;
 			pcm[i] = s;
-			if (d >= 2 || d <= -2)
-				loud = 1;
+			/* Anything but 0x7F, 0x80 or 0x81 is sound. */
+			loud |= (uint8_t)(s - 0x7Fu) > 2u;
 		}
 		if (loud) {
-			vm->sound_tail_frames = 3;
+			vm->sound_tail_frames = MAC_SOUND_TAIL_FRAMES;
 			vm_emit_pcm(vm, pcm, 370);
 		} else if (vm->sound_tail_frames > 0) {
 			vm->sound_tail_frames--;
@@ -1913,6 +2265,9 @@ static void vm_run_one_vbl(MacVM *vm)
 		vm->sound_tail_frames--;
 		vm_emit_pcm(vm, silent, 370);
 	}
+	/* Nothing more is coming: what is waiting goes now. */
+	if (vm->sound_frames_sent == sent_before)
+		vm_flush_pcm(vm);
 }
 
 static void vm_run_vbls_at(MacVM *vm, uint32_t now)
@@ -1925,21 +2280,48 @@ static void vm_run_vbls_at(MacVM *vm, uint32_t now)
 	delta = (int32_t)(now - vm->last_vbl_tick);
 	if (delta <= 0)
 		return;
+	/* A program that has raised the interrupt mask in SR (as a Mac's do
+	 * around changes to what their VBL tasks also use: a queue of
+	 * sounds, a list of animation frames) gets no vertical retrace
+	 * interrupt until it lowers it, as on a Macintosh. The tasks run
+	 * when it does, a few ticks late at most; one that keeps the mask
+	 * up for two seconds has them run regardless. */
+	if ((vm->cpu.sr & 0x0700u) && delta < 120) {
+		cstat.masked++;
+		return;
+	}
 	/* Catch up across multi-tick wakes (e.g. 10 ms jiffy quantization on
 	 * CONFIG_HZ=100 or momentary SCSI/paint pauses) without runaway burst. */
-	if (delta > 4) {
-		vm->last_vbl_tick = now - 4u;
-		delta = 4;
+	if (cstat_on()) {
+		cstat.ticks += (uint32_t)delta;
+		cstat.late[delta > 4 ? 4 : delta]++;
+		if (delta > MAC_VBL_CATCHUP)
+			cstat.dropped += (uint32_t)delta - MAC_VBL_CATCHUP;
 	}
+	if (delta > MAC_VBL_CATCHUP) {
+		vm->last_vbl_tick = now - MAC_VBL_CATCHUP;
+		delta = MAC_VBL_CATCHUP;
+	}
+	vm->last_vbl_us = vm_clock_us();
 	for (step = 0; step < delta && !vm->cpu.halted; step++) {
+		uint32_t t0 = cstat.on > 0 ? cstat_us() : 0;
+		uint32_t s0 = vm->step_count;
+
 		vm->last_vbl_tick++;
 		vm_run_one_vbl(vm);
+		if (cstat.on > 0) {
+			cstat.vbls++;
+			cstat.vbl_steps += vm->step_count - s0;
+			cstat.vbl_us += cstat_us() - t0;
+		}
 	}
+	if (cstat.on > 0)
+		cstat_report();
 }
 
 void vm_run_vbls(MacVM *vm)
 {
-	vm_run_vbls_at(vm, vm_ticks_refresh(vm));
+	vm_run_vbls_at(vm, vm_ticks_fast(vm));
 }
 
 /* ---- Synthetic 1-bit Main GDevice (_GetMainDevice) ---- */
@@ -3388,6 +3770,7 @@ void mac_trap(MacVM *vm, uint16_t op)
 	uint16_t trap;
 	int autopop = 0;
 
+	cstat.traps++;
 	{
 		uint32_t now = vm_ticks_fast(vm);
 
@@ -4126,6 +4509,7 @@ void mac_trap(MacVM *vm, uint16_t op)
 		}
 		has_src = read_guest_bm(vm, src_b, &sbm);
 		has_dst = read_guest_bm(vm, dst_b, &dbm);
+		cstat.blits++;
 
 		if (has_src && has_dst) {
 			/* Offscreen 1-bpp -> Offscreen 1-bpp. */
@@ -4155,7 +4539,11 @@ void mac_trap(MacVM *vm, uint16_t op)
 					(fmw && fmw != mw && fmw->visible &&
 					 fmw->s8);
 				int diff_rc = -1;
+				S8Rect parts[CB_MAX_RECTS];
+				int nparts = 1, pi;
 
+				parts[0] = dr8;
+				cstat.blit_full += (uint32_t)(dr8.w * dr8.h);
 				apply_clip(vm, mw, s);
 				if (use_mask)
 					s8_clip(s, s8_rect_intersect(s->clip,
@@ -4176,7 +4564,8 @@ void mac_trap(MacVM *vm, uint16_t op)
 						mw->shadow_valid = 0;
 					diff_rc = copybits_dirty_diff(
 						mw, s, vm->ram + sbm.base,
-						sbm.rb, src_bounds, &sr8, &dr8);
+						sbm.rb, src_bounds, &sr8, &dr8,
+						parts, &nparts);
 					if (diff_rc == 0) {
 						uint32_t t = vm_ticks_fast(vm);
 
@@ -4191,24 +4580,38 @@ void mac_trap(MacVM *vm, uint16_t op)
 						mw->shadow_mirror = maddr;
 						mw->shadow_mdx = mdx;
 						mw->shadow_mdy = mdy;
+					} else {
+						nparts = 1;
+						parts[0] = dr8;
 					}
 				}
 				if (diff_rc < 0)
 					mw->shadow_valid = 0;
 				mw->mirror_clean = 0;
-				s8_qd_copybits_1bpp(s, dr8, vm->ram + sbm.base,
-						    sbm.rb, src_bounds,
-						    sr8, mode, mw->fg_idx,
-						    mw->bg_idx);
+				/* Each changed part (or the whole of dr8) goes
+				 * from the same place in the source. */
+				for (pi = 0; pi < nparts; pi++) {
+					S8Rect pd = parts[pi];
+					S8Rect ps = s8_rect(sr8.x + pd.x - dr8.x,
+							    sr8.y + pd.y - dr8.y,
+							    pd.w, pd.h);
+
+					if (diff_rc < 0)
+						ps = sr8;
+					cstat.blit_px += (uint32_t)(pd.w * pd.h);
+					s8_qd_copybits_1bpp(s, pd, vm->ram + sbm.base,
+							    sbm.rb, src_bounds,
+							    ps, mode, mw->fg_idx,
+							    mw->bg_idx);
+					s8_invalidate(mw->s8, pd);
+				}
 				s8_unclip(s);
-				s8_invalidate(mw->s8, dr8);
 				/* On Classic Mac all windows share one screen;
 				 * if a front dialog sits over mw, mirror the
 				 * blit into its surface at matching screen coords. */
 				if (has_front_mirror) {
 					int dx = mw->s8->x - fmw->s8->x;
 					int dy = mw->s8->y - fmw->s8->y;
-					S8Rect fdr = s8_rect_offset(dr8, dx, dy);
 					S8Surface *fs = &fmw->s8->surface;
 
 					fmw->shadow_valid = 0;
@@ -4218,13 +4621,22 @@ void mac_trap(MacVM *vm, uint16_t op)
 						s8_clip(fs, s8_rect_intersect(
 							fs->clip,
 							s8_rect_offset(mask_rect, dx, dy)));
-					s8_qd_copybits_1bpp(fs, fdr,
-							    vm->ram + sbm.base,
-							    sbm.rb, src_bounds,
-							    sr8, mode,
-							    fmw->fg_idx, fmw->bg_idx);
+					for (pi = 0; pi < nparts; pi++) {
+						S8Rect pd = parts[pi];
+						S8Rect fdr = s8_rect_offset(pd, dx, dy);
+						S8Rect ps = diff_rc < 0 ? sr8 :
+							s8_rect(sr8.x + pd.x - dr8.x,
+								sr8.y + pd.y - dr8.y,
+								pd.w, pd.h);
+
+						s8_qd_copybits_1bpp(fs, fdr,
+								    vm->ram + sbm.base,
+								    sbm.rb, src_bounds,
+								    ps, mode,
+								    fmw->fg_idx, fmw->bg_idx);
+						s8_invalidate(fmw->s8, fdr);
+					}
 					s8_unclip(fs);
-					s8_invalidate(fmw->s8, fdr);
 				}
 				{
 					uint32_t t = vm_ticks_fast(vm);

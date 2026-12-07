@@ -64,6 +64,11 @@ static int range_is_unmapped(uint32_t limit)
 
 #define MAC_INIT_BLOCKS		256
 
+/* Ticks the guest has been made to go without: see vm_ticks_refresh. */
+static uint32_t ticks_withheld;
+/* The clock, in microseconds, as vm_ticks last read it. */
+static uint32_t clock_us;
+
 uint32_t vm_ticks(void)
 {
 	struct timespec ts;
@@ -75,16 +80,55 @@ uint32_t vm_ticks(void)
 	 * streams do not slowly drift dry against the 22257 Hz audio FIFO. */
 	sec = (uint64_t)(uint32_t)ts.tv_sec;
 	us = (uint64_t)((uint32_t)ts.tv_nsec / 1000u);
+	clock_us = (uint32_t)sec * 1000000u + (uint32_t)us;
 	return (uint32_t)(sec * 60ULL +
-			  (sec * 57000000ULL + us * 22257ULL) / 370000000ULL);
+			  (sec * 57000000ULL + us * 22257ULL) /
+				  370000000ULL) - ticks_withheld;
 }
 
+uint32_t vm_clock_us(void)
+{
+	return clock_us;
+}
+
+/*
+ * What the guest is to take the tick count to be.
+ *
+ * On a Macintosh Ticks is counted by the vertical retrace interrupt, the
+ * one that runs the VBL tasks: it is never further on than they have run,
+ * it goes up one at a time, and the program gets a sixtieth of a second to
+ * itself between one retrace and the next. Programs with VBL tasks rely on
+ * all three. A game that plays a sound from one, 370 samples a tick,
+ * takes the sound to be over, and its memory free, once the ticks it lasts
+ * have gone by; and it has the task take samples that the program itself
+ * unpacks a little ahead, which several retraces in a row would run out
+ * of.
+ *
+ * So while a program has VBL tasks, the clock it sees is the tasks' count.
+ * When this machine has fallen behind (a slow trap, the window server
+ * painting, a 16 MHz processor), the retraces owed are made up one by one,
+ * with time for the program in between; and beyond MAC_VBL_CATCHUP of them
+ * they are not made up at all: the clock is held back, and for that
+ * program time runs slow instead of skipping.
+ */
 uint32_t vm_ticks_refresh(MacVM *vm)
 {
 	uint32_t t = vm_ticks();
+	int32_t behind = (int32_t)(t - vm->last_vbl_tick);
 
+	if (behind > 0 && has_active_vbl(vm)) {
+		if (behind > MAC_VBL_CATCHUP && !vm->in_vbl)
+			ticks_withheld += (uint32_t)(behind - MAC_VBL_CATCHUP);
+		if (vm->in_vbl ||
+		    (uint32_t)(clock_us - vm->last_vbl_us) < MAC_VBL_SPACING_US) {
+			t = vm->last_vbl_tick;
+		} else {
+			t = vm->last_vbl_tick + 1u;
+		}
+	}
 	vm->cached_ticks = t;
 	vm->last_clk_step = vm->step_count;
+	vm->last_clk_entries = vm->native_entries;
 	return t;
 }
 
@@ -93,7 +137,9 @@ void vm_init_lowmem_defaults(MacVM *vm)
 	/* Synthetic ExitToShell return trampoline at MAC_EXIT_STUB. */
 	vm_wr16(vm, MAC_EXIT_STUB, 0xA9F4);	/* _ExitToShell */
 	vm_wr16(vm, MAC_EXIT_STUB + 2, 0x4E75);	/* RTS */
-	vm_wr16(vm, MAC_CALLBACK_RET, 0x4AFC);	/* ILLEGAL sentinel (native) */
+	vm_wr16(vm, MAC_CALLBACK_RET, 0x4AFC);	/* ILLEGAL: never executed */
+	if (vm->native_m68k)
+		cpu68k_native_install_ret(vm);	/* ... or a JMP out of the guest */
 	vm_wr16(vm, MAC_TRAP_STUB, 0x4E75);	/* RTS */
 	vm_wr16(vm, MAC_UNIMPL_TRAP, 0x4E75);	/* RTS */
 	vm_cache_flush(vm, MAC_STUB_BASE, 64);
@@ -381,41 +427,111 @@ static uint32_t align4(uint32_t n)
 	return (n + 3u) & ~3u;
 }
 
+static uint32_t block_end(const MacBlock *b)
+{
+	return b->addr + align4(b->size ? b->size : 4);
+}
+
+/*
+ * The blocks with memory, in order of address: indexes into vm->blocks,
+ * in a buffer that lasts until the next call. A program has some tens or
+ * hundreds of them, and in order they make the gaps between them one pass
+ * to find. (Looked for block by block, as they lie in the table, it was the
+ * square of the table's size: a fortieth of a second on an SE/30 for each
+ * NewHandle, and, when memory was short and it had to be compacted, a
+ * second or two at a time.)
+ *
+ * The order is kept from one call to the next. Blocks freed since drop out
+ * of it, new ones go on the end, and those that moved are put back in
+ * place: between two calls there are few of either, so it is nearly in
+ * order already and sorting it again is one pass.
+ */
+static int *sorted_buf;
+static uint8_t *sorted_has;	/* by slot: in sorted_buf */
+static int sorted_cap, sorted_n;
+
+static int sorted_blocks(const MacVM *vm, int **out)
+{
+	int n = 0, i, j, k;
+
+	if (sorted_cap < vm->block_cap) {
+		int *nb = realloc(sorted_buf,
+				  (size_t)vm->block_cap * sizeof(*nb));
+		uint8_t *nh;
+
+		if (!nb)
+			return -1;
+		sorted_buf = nb;
+		nh = realloc(sorted_has, (size_t)vm->block_cap);
+		if (!nh)
+			return -1;
+		memset(nh + sorted_cap, 0, (size_t)(vm->block_cap - sorted_cap));
+		sorted_has = nh;
+		sorted_cap = vm->block_cap;
+	}
+	for (k = 0; k < sorted_n; k++) {
+		i = sorted_buf[k];
+		if (i < vm->block_cap && vm->blocks[i].used &&
+		    vm->blocks[i].addr)
+			sorted_buf[n++] = i;
+		else
+			sorted_has[i] = 0;
+	}
+	for (i = 0; i < vm->block_cap; i++)
+		if (!sorted_has[i] && vm->blocks[i].used && vm->blocks[i].addr) {
+			sorted_buf[n++] = i;
+			sorted_has[i] = 1;
+		}
+	for (k = 1; k < n; k++) {
+		int bi = sorted_buf[k];
+		uint32_t at = vm->blocks[bi].addr;
+
+		for (j = k; j > 0 && vm->blocks[sorted_buf[j - 1]].addr > at; j--)
+			sorted_buf[j] = sorted_buf[j - 1];
+		sorted_buf[j] = bi;
+	}
+	sorted_n = n;
+	*out = sorted_buf;
+	return n;
+}
+
+/* The lowest gap of at least need bytes in [heap_start, heap_end) among
+ * the n blocks of idx (in order of address), leaving out block skip. */
+static uint32_t gap_in(const MacVM *vm, const int *idx, int n, int skip,
+		       uint32_t need)
+{
+	uint32_t cur = vm->heap_start;
+	int k;
+
+	for (k = 0; k < n; k++) {
+		const MacBlock *b = &vm->blocks[idx[k]];
+		uint32_t end;
+
+		if (idx[k] == skip)
+			continue;
+		if (b->addr >= vm->heap_end)
+			break;
+		if (b->addr > cur && b->addr - cur >= need)
+			return cur;
+		end = block_end(b);
+		if (end > cur)
+			cur = end;
+	}
+	if (cur < vm->heap_end && vm->heap_end - cur >= need)
+		return cur;
+	return 0;
+}
+
 /* Finds the lowest gap of at least need bytes in [heap_start, heap_end). */
 static uint32_t find_gap(const MacVM *vm, uint32_t need)
 {
-	uint32_t cur = vm->heap_start;
+	int *idx, n;
 
 	if (need == 0)
 		need = 4;
 	need = align4(need);
-	for (;;) {
-		uint32_t next_blk = vm->heap_end;
-		int i;
-
-		for (i = 0; i < vm->block_cap; i++) {
-			const MacBlock *b = &vm->blocks[i];
-			uint32_t bend;
-
-			if (!b->used || !b->addr)
-				continue;
-			bend = b->addr + align4(b->size ? b->size : 4);
-			if (b->addr <= cur && bend > cur) {
-				cur = bend;
-				next_blk = cur;
-				break;
-			}
-			if (b->addr > cur && b->addr < next_blk)
-				next_blk = b->addr;
-		}
-		if (next_blk == cur)
-			continue;
-		if (cur + need <= next_blk)
-			return cur;
-		if (next_blk >= vm->heap_end)
-			return 0;
-		cur = next_blk;
-	}
+	n = sorted_blocks(vm, &idx);
+	return n < 0 ? 0 : gap_in(vm, idx, n, -1, need);
 }
 
 void vm_purge_mem(MacVM *vm, uint32_t needed)
@@ -441,54 +557,36 @@ void vm_purge_mem(MacVM *vm, uint32_t needed)
 
 uint32_t vm_compact_mem(MacVM *vm, uint32_t needed)
 {
-	uint32_t cursor = vm->heap_start;
+	int *idx, n, k;
 
-	for (;;) {
-		int best = -1, i;
-		uint32_t best_addr = vm->heap_end;
+	if (needed)
+		needed = align4(needed);
+	n = sorted_blocks(vm, &idx);
+	if (n < 0)
+		return vm_max_block(vm);
+	/* Lowest first, each relocatable block goes down to the lowest gap it
+	 * fits, and idx is kept in order of address as it does. */
+	for (k = 0; k < n; k++) {
+		int bi = idx[k], p;
+		MacBlock *b = &vm->blocks[bi];
+		uint32_t dst;
 
-		for (i = 0; i < vm->block_cap; i++) {
-			const MacBlock *b = &vm->blocks[i];
-
-			if (!b->used || !b->addr)
-				continue;
-			if (b->addr >= cursor && b->addr < best_addr) {
-				best_addr = b->addr;
-				best = i;
-			}
+		if (b->mp_idx < 0 || (b->state & 0x80u))
+			continue;
+		dst = gap_in(vm, idx, n, bi, align4(b->size ? b->size : 4));
+		if (!dst || dst >= b->addr)
+			continue;
+		if (b->size) {
+			memmove(vm->ram + dst, vm->ram + b->addr, b->size);
+			vm_cache_flush(vm, dst, b->size);
 		}
-		if (best < 0)
-			break;
-		{
-			MacBlock *b = &vm->blocks[best];
-			uint32_t span = align4(b->size ? b->size : 4);
-
-			if (b->mp_idx >= 0 && !(b->state & 0x80u)) {
-				uint32_t dst;
-
-				b->used = 0;
-				dst = find_gap(vm, b->size);
-				b->used = 1;
-				if (dst && dst < b->addr) {
-					if (b->size) {
-						memmove(vm->ram + dst,
-							vm->ram + b->addr,
-							b->size);
-						vm_cache_flush(vm, dst,
-							       b->size);
-					}
-					b->addr = dst;
-					vm_wr32(vm,
-						MAC_MP_BASE +
-							(uint32_t)b->mp_idx *
-								4u,
-						dst);
-					if (needed && find_gap(vm, needed))
-						return vm_max_block(vm);
-				}
-			}
-			cursor = best_addr + span;
-		}
+		b->addr = dst;
+		vm_wr32(vm, MAC_MP_BASE + (uint32_t)b->mp_idx * 4u, dst);
+		for (p = k; p > 0 && vm->blocks[idx[p - 1]].addr > dst; p--)
+			idx[p] = idx[p - 1];
+		idx[p] = bi;
+		if (needed && gap_in(vm, idx, n, -1, needed))
+			return vm_max_block(vm);
 	}
 	return vm_max_block(vm);
 }
@@ -799,33 +897,22 @@ uint32_t vm_free_mem(const MacVM *vm)
 uint32_t vm_max_block(const MacVM *vm)
 {
 	uint32_t cur = vm->heap_start, best = 0;
+	int *idx, n, k;
 
-	for (;;) {
-		uint32_t next_blk = vm->heap_end;
-		int i;
+	n = sorted_blocks(vm, &idx);
+	for (k = 0; k < n; k++) {
+		const MacBlock *b = &vm->blocks[idx[k]];
+		uint32_t end;
 
-		for (i = 0; i < vm->block_cap; i++) {
-			const MacBlock *b = &vm->blocks[i];
-			uint32_t bend;
-
-			if (!b->used || !b->addr)
-				continue;
-			bend = b->addr + align4(b->size ? b->size : 4);
-			if (b->addr <= cur && bend > cur) {
-				cur = bend;
-				next_blk = cur;
-				break;
-			}
-			if (b->addr > cur && b->addr < next_blk)
-				next_blk = b->addr;
-		}
-		if (next_blk == cur)
-			continue;
-		if (next_blk > cur && next_blk - cur > best)
-			best = next_blk - cur;
-		if (next_blk >= vm->heap_end)
+		if (b->addr >= vm->heap_end)
 			break;
-		cur = next_blk;
+		if (b->addr > cur && b->addr - cur > best)
+			best = b->addr - cur;
+		end = block_end(b);
+		if (end > cur)
+			cur = end;
 	}
+	if (vm->heap_end > cur && vm->heap_end - cur > best)
+		best = vm->heap_end - cur;
 	return best;
 }

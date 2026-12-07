@@ -1305,6 +1305,29 @@ static void exec_groupE(MacVM *vm, uint16_t op)
 	}
 }
 
+uint32_t cpu68k_stat[CPU68K_NSTAT];
+uint32_t cpu68k_fault_pc[CPU68K_NFAULT], cpu68k_fault_n[CPU68K_NFAULT];
+uint32_t cpu68k_fault_op[CPU68K_NFAULT], cpu68k_fault_a[CPU68K_NFAULT];
+
+/* For S8_CLASSIC_STATS: which instructions it is that fault out of native
+ * execution, and how often. */
+static void __attribute__((unused)) cpu68k_fault_note(MacVM *vm, uint32_t pc)
+{
+	int i;
+
+	for (i = 0; i < CPU68K_NFAULT; i++) {
+		if (cpu68k_fault_n[i] && cpu68k_fault_pc[i] != pc)
+			continue;
+		if (!cpu68k_fault_n[i]) {
+			cpu68k_fault_pc[i] = pc;
+			cpu68k_fault_op[i] = vm_rd32(vm, pc);
+			cpu68k_fault_a[i] = vm->cpu.a[(vm_rd16(vm, pc) & 7)];
+		}
+		cpu68k_fault_n[i]++;
+		return;
+	}
+}
+
 static inline void cpu68k_step_inline(MacVM *vm)
 {
 	Cpu68k *c = &vm->cpu;
@@ -1322,6 +1345,7 @@ static inline void cpu68k_step_inline(MacVM *vm)
 		return;
 	}
 	vm->step_count++;
+	cpu68k_stat[CPU68K_STAT_STEPS]++;
 
 	switch (op >> 12) {
 	case 0x0:
@@ -1453,6 +1477,55 @@ m68k_enter_guest(const Cpu68k *c)
 	__builtin_unreachable();
 }
 
+/*
+ * The way back from a callback (a VBL task, a filter procedure) without a
+ * signal. Guest RAM and this program share one address space, so the word
+ * a callback returns to, MAC_CALLBACK_RET, need not be an ILLEGAL for the
+ * kernel to turn into SIGILL: it is a JMP to the stub below, which puts the
+ * guest's registers where the signal handler would have and longjmps to
+ * native_run_loop. A VBL task runs 60 times a second, and the kernel's
+ * work to deliver a signal is most of what an idle one costs.
+ */
+Cpu68k *volatile s8_native_ret_cpu;
+uint8_t s8_native_ret_stack[2048];
+void s8_native_ret_stub(void);
+void s8_native_ret_c(void);
+
+__asm__(
+	"	.text\n"
+	"	.even\n"
+	"	.globl	s8_native_ret_stub\n"
+	"s8_native_ret_stub:\n"
+	"	movel	%a0,-(%sp)\n"
+	"	moveal	s8_native_ret_cpu,%a0\n"
+	"	moveml	%d0-%d7,(%a0)\n"
+	"	moveml	%a1-%a6,36(%a0)\n"
+	"	movel	(%sp)+,32(%a0)\n"
+	"	movel	%sp,60(%a0)\n"
+	"	movew	%ccr,%d0\n"
+	"	moveb	%d0,69(%a0)\n"
+	"	lea	s8_native_ret_stack+2048,%sp\n"
+	"	jsr	s8_native_ret_c\n"
+);
+
+void s8_native_ret_c(void)
+{
+	s8_native_ret_cpu->pc = MAC_CALLBACK_RET;
+	s8_native_ret_cpu->sr &= (uint16_t)(0xFF00u | SR_CCR_MASK);
+	native_trap_sig = 0;
+	in_native_guest = 0;
+	cpu68k_stat[CPU68K_STAT_RET]++;
+	siglongjmp(*native_jmp_cur, 1);
+}
+
+void cpu68k_native_install_ret(MacVM *vm)
+{
+	uint32_t stub = (uint32_t)(uintptr_t)s8_native_ret_stub;
+
+	vm_wr16(vm, MAC_CALLBACK_RET, 0x4EF9);		/* JMP (xxx).L */
+	vm_wr32(vm, MAC_CALLBACK_RET + 2, stub);
+}
+
 static void native_sig_handler(int sig, siginfo_t *si, void *uctx)
 {
 	ucontext_t *uc = (ucontext_t *)uctx;
@@ -1491,8 +1564,13 @@ static void native_sig_handler(int sig, siginfo_t *si, void *uctx)
 			c->a[i] = (uint32_t)uc->uc_mcontext.gregs[R_A0 + i];
 		}
 		c->pc = pc;
-		c->sr = (uint16_t)((uint32_t)uc->uc_mcontext.gregs[R_PS] &
-				   SR_CCR_MASK);
+		/* The condition codes are the processor's; the rest of SR,
+		 * the interrupt mask above all, is the guest's own idea,
+		 * kept up by the interpreter when a (privileged) write to
+		 * SR faults out to it. See vm_run_vbls. */
+		c->sr = (uint16_t)((c->sr & ~SR_CCR_MASK) |
+				   ((uint32_t)uc->uc_mcontext.gregs[R_PS] &
+				    SR_CCR_MASK));
 	}
 	native_trap_sig = sig;
 	in_native_guest = 0;
@@ -1546,6 +1624,7 @@ static int native_run_loop(MacVM *vm, uint32_t stop_pc, int use_stop,
 	}
 	native_depth++;
 	native_vm = vm;
+	s8_native_ret_cpu = &vm->cpu;
 	native_jmp_cur = &jb;
 
 	while (!c->halted && exits < max_exits) {
@@ -1579,17 +1658,31 @@ static int native_run_loop(MacVM *vm, uint32_t stop_pc, int use_stop,
 			continue;
 		}
 
+		vm->native_entries++;
 		if (sigsetjmp(jb, 0) == 0) {
 			in_native_guest = 1;
 			m68k_enter_guest(c);
 		}
 		in_native_guest = 0;
 		exits++;
+		if (native_trap_sig)
+			cpu68k_stat[native_trap_sig == SIGALRM
+					    ? CPU68K_STAT_ALRM
+					    : native_trap_sig == SIGILL
+						      ? CPU68K_STAT_ILL
+						      : CPU68K_STAT_SEGV]++;
 
 		if (native_trap_sig == SIGALRM) {
 			if (use_stop) {
+				/* A callback is seen through to its end,
+				 * however long the machine takes over it: to
+				 * drop a VBL task half way leaves what it was
+				 * in the middle of changing (a sound's
+				 * pointers, say) as no program expects to
+				 * find it. Only one that never returns is
+				 * given up on, after five seconds. */
 				native_alarm_hit = 1;
-				if (++cb_alarms >= 8)
+				if (++cb_alarms >= 500)
 					break;
 				continue;
 			}
@@ -1622,6 +1715,8 @@ static int native_run_loop(MacVM *vm, uint32_t stop_pc, int use_stop,
 		if (native_trap_sig == SIGSEGV || native_trap_sig == SIGBUS) {
 			uint32_t before_pc = c->pc;
 
+			cpu68k_fault_note(vm, before_pc);
+
 			cpu68k_step_inline(vm);
 			if (!c->halted && c->pc == before_pc) {
 				fault(vm, before_pc, 0,
@@ -1640,6 +1735,8 @@ static int native_run_loop(MacVM *vm, uint32_t stop_pc, int use_stop,
 	in_native_guest = 0;
 	native_jmp_cur = saved_jmp;
 	native_vm = saved_vm;
+	if (saved_vm)
+		s8_native_ret_cpu = &saved_vm->cpu;
 	native_depth--;
 	return exits;
 }
@@ -1647,6 +1744,11 @@ static int native_run_loop(MacVM *vm, uint32_t stop_pc, int use_stop,
 void cpu68k_native_set_timer(int on)
 {
 	(void)on;
+}
+
+void cpu68k_native_install_ret(MacVM *vm)
+{
+	(void)vm;
 }
 #endif
 
@@ -1674,8 +1776,7 @@ int cpu68k_run(MacVM *vm, int max_steps)
 int vm_run_until(MacVM *vm, uint32_t stop_pc, int max_steps)
 {
 #ifdef __m68k__
-	if (vm->native_m68k && stop_pc < vm->ram_size - 1u &&
-	    vm_rd16(vm, stop_pc) == 0x4AFCu) {
+	if (vm->native_m68k && stop_pc == MAC_CALLBACK_RET) {
 		if (native_run_loop(vm, stop_pc, 1, max_steps) >= 0)
 			return vm->cpu.pc == stop_pc ? 0 : -1;
 	}

@@ -701,8 +701,19 @@ static int handle(Client *c, const char *buf, int n, int fd)
 
 		NEED(S8WindowDamage);
 		w = wm_find(c, m->id);
-		if (w)
+		if (w) {
+			const S8DamageRect *more =
+				(const S8DamageRect *)(buf + sizeof(*m));
+			int k, extra = (n - (int)sizeof(*m)) /
+				       (int)sizeof(*more);
+
 			wm_window_damage(w, s8_rect(m->x, m->y, m->w, m->h));
+			for (k = 0; k < extra; k++)
+				wm_window_damage(w, s8_rect(more[k].x,
+							    more[k].y,
+							    more[k].w,
+							    more[k].h));
+		}
 		break;
 	}
 	case S8_C_WINDOW_LIMITS: {
@@ -1112,7 +1123,7 @@ int main(int argc, char **argv)
 	signal(SIGHUP, on_signal);
 	set_oom_score_adj(-500);	/* keep display server alive under OOM */
 
-	sound_open(audio_spec, fb_spec);
+	sound_open(audio_spec, fb_spec, socket_path);
 	if (screen_open(fb_spec)) {
 		sound_close();
 		LOG("no screen to draw on");

@@ -573,6 +573,105 @@ static void test_low_mem_reclaim_and_mmap(void)
 	vm_free(&vm);
 }
 
+/* Every used block in the heap, and none on top of another. */
+static int heap_consistent(const MacVM *vm)
+{
+	int i, j;
+
+	for (i = 0; i < vm->block_cap; i++) {
+		const MacBlock *a = &vm->blocks[i];
+
+		if (!a->used || !a->addr)
+			continue;
+		if (a->addr < vm->heap_start ||
+		    a->addr + ((a->size + 3u) & ~3u) > vm->heap_end)
+			return 0;
+		for (j = i + 1; j < vm->block_cap; j++) {
+			const MacBlock *b = &vm->blocks[j];
+			uint32_t ae = a->addr + ((a->size ? a->size : 4) + 3u) / 4u * 4u;
+			uint32_t be = b->addr + ((b->size ? b->size : 4) + 3u) / 4u * 4u;
+
+			if (b->used && b->addr && a->addr < be && b->addr < ae)
+				return 0;
+		}
+	}
+	return 1;
+}
+
+/* The largest free run, found a byte at a time. */
+static uint32_t brute_max_block(const MacVM *vm)
+{
+	uint32_t a, run = 0, best = 0;
+
+	for (a = vm->heap_start; a < vm->heap_end; a += 4) {
+		int i, used = 0;
+
+		for (i = 0; i < vm->block_cap && !used; i++) {
+			const MacBlock *b = &vm->blocks[i];
+			uint32_t be = b->addr + ((b->size ? b->size : 4) + 3u) / 4u * 4u;
+
+			used = b->used && b->addr && b->addr <= a && a < be;
+		}
+		run = used ? 0 : run + 4;
+		if (run > best)
+			best = run;
+	}
+	return best;
+}
+
+static void test_heap_allocator_model(void)
+{
+	MacVM vm;
+	uint32_t hs[40], tags[40];
+	int i, step, ok = 1, max_ok = 1, data_ok = 1;
+	unsigned seed = 12345;
+
+	assert(!vm_init(&vm, 192u * 1024u));
+	vm.headless = 1;
+	memset(hs, 0, sizeof(hs));
+	for (step = 0; step < 400 && ok; step++) {
+		int k;
+
+		seed = seed * 1103515245u + 12345u;
+		k = (int)((seed >> 16) % 40u);
+		if (hs[k]) {
+			uint32_t p = vm_handle_deref(&vm, hs[k]);
+
+			if (p && vm_rd32(&vm, p) != tags[k])
+				data_ok = 0;
+			vm_free_handle(&vm, hs[k]);
+			hs[k] = 0;
+		} else {
+			uint32_t size = 4u + ((seed >> 8) % 6000u);
+
+			hs[k] = vm_alloc_handle(&vm, size, 0);
+			if (hs[k]) {
+				tags[k] = seed;
+				vm_wr32(&vm, vm_handle_deref(&vm, hs[k]), seed);
+			}
+		}
+		if ((step % 37) == 0)
+			vm_compact_mem(&vm, 0);
+		ok = heap_consistent(&vm);
+		if ((step % 23) == 0 && vm_max_block(&vm) != brute_max_block(&vm))
+			max_ok = 0;
+	}
+	for (i = 0; i < 40; i++)
+		if (hs[i] && vm_rd32(&vm, vm_handle_deref(&vm, hs[i])) != tags[i])
+			data_ok = 0;
+	check("heap blocks never overlap through allocs, frees, compaction", ok);
+	check("handle contents survive compaction", data_ok);
+	check("MaxBlock is the largest free run in the heap", max_ok);
+	{
+		/* Compacted, the free space is one run at the top. */
+		vm_compact_mem(&vm, 0);
+		check("full compaction leaves one free run",
+		      vm_max_block(&vm) == brute_max_block(&vm) &&
+		      vm_max_block(&vm) + 64u >= vm_free_mem(&vm));
+	}
+	vm_free(&vm);
+}
+
 int main(void)
 {
 	printf("Classic 68k CPU & Mac OS Toolbox unit tests:\n");
@@ -585,6 +684,7 @@ int main(void)
 	test_classic_sound_bridge();
 	test_vm_ticks_monotonic();
 	test_low_mem_reclaim_and_mmap();
+	test_heap_allocator_model();
 	printf("%d checks passed\n", passed);
 	return 0;
 }

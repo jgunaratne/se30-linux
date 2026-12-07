@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <signal.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -492,17 +493,37 @@ static void update_window(S8Window *w)
 		w->fd = -1;
 		return;
 	}
-	for (i = 0; i < n; i++) {
-		S8WindowDamage m = { { S8_C_WINDOW_DAMAGE, sizeof(m) } };
+	{
+		struct {
+			S8WindowDamage m;
+			S8DamageRect more[S8_DIRTY_RECTS - 1];
+		} d;
+		int k = 0;
 
-		if (s8_rect_empty(todo[i]))
-			continue;
-		m.id = w->id;
-		m.x = todo[i].x;
-		m.y = todo[i].y;
-		m.w = todo[i].w;
-		m.h = todo[i].h;
-		post(&m, -1);
+		memset(&d, 0, sizeof(d));
+		d.m.hdr.type = S8_C_WINDOW_DAMAGE;
+		d.m.id = w->id;
+		for (i = 0; i < n; i++) {
+			if (s8_rect_empty(todo[i]))
+				continue;
+			if (!k) {
+				d.m.x = todo[i].x;
+				d.m.y = todo[i].y;
+				d.m.w = todo[i].w;
+				d.m.h = todo[i].h;
+			} else {
+				d.more[k - 1].x = todo[i].x;
+				d.more[k - 1].y = todo[i].y;
+				d.more[k - 1].w = todo[i].w;
+				d.more[k - 1].h = todo[i].h;
+			}
+			k++;
+		}
+		if (!k)
+			return;
+		d.m.hdr.size = sizeof(S8WindowDamage) +
+			       (k - 1) * sizeof(S8DamageRect);
+		post(&d, -1);
 	}
 }
 
@@ -1178,6 +1199,10 @@ void s8_sound_play(const char *name)
 	post(&m, -1);
 }
 
+/* The sound engine's PCM pipe (server/sound.c), if it has one: -2 before
+ * it has been looked for, -1 if there is none. */
+static int pcm_pipe = -2;
+
 void s8_sound_pcm(const uint8_t *samples, int count)
 {
 	const size_t hdr_sz = offsetof(S8SoundPcm, samples);
@@ -1186,6 +1211,33 @@ void s8_sound_pcm(const uint8_t *samples, int count)
 
 	if (!samples || count <= 0)
 		return;
+	if (pcm_pipe == -2) {
+		const char *path = getenv(S8_SOCKET_ENV);
+		char name[128];
+
+		snprintf(name, sizeof(name), "%s.pcm",
+			 path ? path : S8_SOCKET_DEFAULT);
+		pcm_pipe = open(name, O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+		if (pcm_pipe >= 0)
+			signal(SIGPIPE, SIG_IGN);
+		else
+			pcm_pipe = -1;
+	}
+	while (pcm_pipe >= 0 && off < count) {
+		/* Up to PIPE_BUF goes in whole or not at all. A pipe that
+		 * is full means nothing is playing it: let the sound go. */
+		int chunk = count - off > 2048 ? 2048 : count - off;
+		ssize_t n = write(pcm_pipe, samples + off, (size_t)chunk);
+
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n < 0 && errno != EAGAIN) {
+			close(pcm_pipe);
+			pcm_pipe = -1;
+			break;
+		}
+		off += chunk;
+	}
 	while (off < count) {
 		int chunk = count - off;
 
